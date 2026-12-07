@@ -5,10 +5,11 @@
 - One window that takes a Cosmo from stock to an installed
   [cosmo-linux618](https://github.com/atzandrew/cosmo-linux618) release,
   with a backup first and a way back.
-- Runs on Linux, macOS and Windows with as few extra dependencies as
-  possible.
-- Never installs third-party tools. Missing tools get instructions and
-  links only.
+- Runs on Linux, macOS and Windows. Regular users download one app file
+  per OS and double-click it; nothing else to install apart from
+  mtkclient.
+- Never installs or ships third-party tools. Missing tools get
+  instructions and links only.
 
 Out of scope for now: kernel-only or OS-only installs (the kernel
 modules live in the root filesystem, so the two must match), Gemini PDA
@@ -16,51 +17,81 @@ and Astro Slide (no releases yet).
 
 ## Stack
 
-- One Python file, Tkinter for the UI, standard library only.
-- mtkclient is run as a separate program (`mtk ...`), not imported.
-  mtkclient already needs Python, so anyone with a working `mtk` has
-  what Launchpad needs.
-- No bundled executables: a bundle could not use the user's own
-  mtkclient, and unsigned builds trip SmartScreen and Gatekeeper.
+- Python with Qt (PySide6). Qt style sheets give the look; the Nunito
+  font is bundled (`launchpad/fonts/`, SIL Open Font License) and loaded
+  at start, so it looks the same on every OS.
+- **Downloadable builds:** PyInstaller packs Python, Qt and Launchpad
+  into one app per OS, built by GitHub Actions on each release. The
+  builds are unsigned: Windows shows an "unknown publisher" warning,
+  macOS needs right-click, Open the first time. The download page says so.
+- **From source:** `python3 launchpad.py`. Needs PySide6, which every
+  mtkclient install already has (it is in mtkclient's requirements).
+- mtkclient is run as a separate program (`mtk ...`), never imported and
+  never bundled. Reasons: its device loaders are MediaTek binaries with
+  no clear license; the USB driver or udev rules need admin rights
+  anyway; and users get mtkclient fixes without a Launchpad release.
+
+## Finding mtk
+
+A packaged app does not see the shell's `PATH` on macOS (and often not
+on Windows), so Launchpad searches itself, in this order:
+
+1. The path saved in Settings ("Locate mtk...").
+2. `mtk` on `PATH`.
+3. Usual install folders: `~/.local/bin`, `/opt/homebrew/bin`,
+   `/usr/local/bin`, `/usr/bin`; on Windows the Python `Scripts` folders
+   under `%APPDATA%` and `%LOCALAPPDATA%`.
+
+A git clone gives `mtk.py`, which must run with the user's Python, not
+the app's. Launchpad uses a `.venv`/`venv` next to `mtk.py` if there is
+one, else `python3`/`python`/`py` on `PATH`, else the Python chosen in
+Settings.
+
+`mtk` is started with a cleaned environment: the packaged app's own
+library and Qt paths are removed (they can break the user's Python),
+`PYTHONUNBUFFERED=1` is set for live output, and on Windows no console
+window opens.
 
 ## Prerequisites panel
 
 Shown at start. Each line is a check with a status and, when it fails,
-per-platform instructions with links. Every other control stays disabled
-until the required checks pass.
+per-platform instructions with links. Only mtkclient blocks the rest of
+the app; the other checks warn, because their detection can miss
+unusual setups.
 
-| Check | Required | How it is detected |
+| Check | Blocks | How it is detected |
 |---|---|---|
-| mtkclient | yes | `mtk` on `PATH`, or a path set in Settings (git clones run as `python mtk.py`); `mtk --help` must succeed |
-| USB access | yes | Linux: mtkclient udev rules present. Windows: UsbDk installed. macOS: libusb present. A failed connect also points here |
-| Tkinter | yes | if missing, Launchpad cannot open a window; the command-line error message names the package (`python3-tk`, `tk`, Homebrew `python-tk`) |
-| zstd | for installs | Python 3.14+ (`compression.zstd`), else the `zstd` program |
+| mtkclient | yes | found as above; `mtk --help` must succeed |
+| USB access | no | Linux: a udev rule giving access to vendor `0e8d`. Windows: UsbDk service installed. macOS: libusb present |
+| zstd | installs only | Python 3.14+ (`compression.zstd`) in the app; else the `zstd` program |
 
 ## Connect and identity
 
-mtkclient keeps the device in download mode after a command, and saves
-the session in `.state` and `hwparam.json` in its working directory. The
-next `mtk` run started in the same directory picks the session up
-without a power-cycle. `mtk reset` reboots the device and deletes
-`.state`.
+mtkclient keeps the device in download mode after a command and saves
+the session in `.state` (and `hwparam.json`). A later `mtk` run that
+finds `.state` and the device still on USB picks the session up without
+a power-cycle. `mtk reset` reboots the device and deletes `.state`.
 
-Launchpad therefore:
+Where mtk looks for `.state`: the working directory, except for `rl`
+and `wl`, which use the directory given on the command line. Launchpad:
 
-1. Runs every `mtk` command from one fixed working directory (its own
-   data folder).
-2. **Connect:** asks the user to start with the device off and plugged
-   in, runs `mtk printgpt` (saved with each backup), and waits for the
-   power-cycle. Shows the steps for the device; times out with the
-   "hold power for about 10 s and try again" advice.
-3. Reads `hwparam.json`:
-   - `hwcode` must be `0x788` (MT6771, Cosmo). Anything else: refuse all
-     writes.
-   - `meid`, `socid` and `cid` (eMMC) identify the unit. Shown in the
-     window and stored with every backup.
-4. **Finish:** runs `mtk reset` and tells the user to unplug.
-5. A stale session (device unplugged or rebooted while `.state` exists)
-   is detected by a timeout; Launchpad deletes `.state` and asks for a
-   fresh connect.
+1. Runs every `mtk` command from one fixed session folder.
+2. For `rl` (backups), copies `.state` into the backup folder before the
+   run and moves it back after.
+3. **Connect** is the only step allowed to catch a device. It runs
+   `mtk printgpt` and waits for the power-cycle (timeout with the
+   "hold power for about 10 s and try again" advice).
+4. Every other step is guarded: if mtk prints that it is waiting for a
+   device, the session was lost. Launchpad stops mtk at once (nothing has
+   been written yet) and asks for a new Connect. This way a write can
+   never go to a device that was swapped in after Connect.
+5. Identity comes from `.state`, which mtk rewrites on each fresh
+   connect:
+   - `hwcode` must be `0x788` (MT6771, Cosmo). Anything else: no writes.
+   - `meid` and `socid` identify the unit; `cid` (eMMC) from
+     `hwparam.json` when present. Shown in the window and stored with
+     every backup.
+6. **Finish** runs `mtk reset` and tells the user to unplug.
 
 ## Backups
 
@@ -68,11 +99,11 @@ Launchpad therefore:
 - Default: `mtk rl <dir> --skip userdata` (every partition except
   userdata). Optional: include userdata (tens of GB, slow).
 - Each backup gets `backup.json`: date, unit IDs, mtkclient version,
-  partition list with sizes and SHA-256.
+  partition list with sizes and SHA-256, and the `printgpt` output.
 - Check after reading: `nvdata`, `nvram`, `proinfo`, `protect1`, `boot`,
   `dtbo` present; `nvdata` and `protect1` not all `0x00` or all `0xff`.
-- The list view shows date, unit ID (and whether it matches the
-  connected unit), size, and whether userdata is included.
+- The list shows date, unit (and whether it matches the connected
+  unit), size, and whether userdata is included.
 - Reminder in the UI: copy backups somewhere else; never share them
   (they hold the IMEI).
 
@@ -81,13 +112,14 @@ Launchpad therefore:
 - Pick a backup, then partitions from a checklist.
 - Default selection: `boot`, `dtbo`, and `userdata` if the backup has it.
 - Per-unit partitions (`nvram`, `nvdata`, `nvcfg`, `proinfo`,
-  `protect1`, `protect2`, `persist`) and bootloader partitions
-  (`seccfg`, `lk`, `tee` and the like) are unchecked and under
-  "Advanced".
-- Before writing, the backup's unit IDs are compared with the connected
-  unit. On a mismatch Launchpad shows a strong warning (restoring
-  another unit's per-unit partitions clones its IMEI and MAC addresses)
-  and requires an explicit "restore anyway". It never blocks.
+  `protect1`, `protect2`, `persist`) and every other partition are
+  unchecked, under "Advanced".
+- Each file is checked against its SHA-256 before writing, and against
+  the partition size on the device.
+- The backup's unit IDs are compared with the connected unit. On a
+  mismatch Launchpad shows a strong warning (restoring another unit's
+  per-unit partitions clones its IMEI and MAC addresses) and requires an
+  explicit "restore anyway". It never blocks.
 
 ## Download
 
@@ -104,7 +136,7 @@ Launchpad therefore:
 
 ## Full install
 
-Steps, each its own screen with a confirm:
+Steps, each with a confirm:
 
 1. **Screen check:** `mtk r expdb`, search for the panel ID.
    `NT36672 id = 0x80, id1=0x70`: carry on. SSD2092 or unknown: stop,
@@ -119,9 +151,8 @@ Steps, each its own screen with a confirm:
 
 ## Open questions
 
-- Are `meid`, `socid` and `cid` filled in on every Cosmo and every
-  mtkclient version?
-- Exact stale-session behaviour of `mtk` (hang or error).
+- Are `meid` and `socid` filled in on every Cosmo and every mtkclient
+  version?
 - How to detect whether the bootloader is already unlocked.
 - Exact list of Cosmo bootloader partitions, from `printgpt` on a unit.
 - Windows test machine.

@@ -1,0 +1,152 @@
+/* Launchpad baseline theme. @FONT@ is replaced with the loaded font family. */
+
+* {
+    font-family: "@FONT@";
+    font-size: 14px;
+    color: #1d2033;
+}
+
+QMainWindow, #page, QScrollArea, QScrollArea > QWidget > QWidget {
+    background: #f4f5fa;
+}
+
+/* ---------- sidebar ---------- */
+#sidebar {
+    background: #171a2e;
+}
+#sidebar QLabel { color: #e8eaf6; }
+#brand { font-size: 24px; font-weight: 800; color: #ffffff; }
+#brandSub { font-size: 12px; color: #8b90b3; }
+#nav {
+    text-align: left;
+    padding: 11px 16px;
+    border: none;
+    border-radius: 10px;
+    background: transparent;
+    color: #c5c8e6;
+    font-size: 15px;
+    font-weight: 600;
+}
+#nav:hover { background: #23274a; color: #ffffff; }
+#nav:checked { background: #5b5bf0; color: #ffffff; }
+#nav:disabled { color: #4a4e70; }
+#deviceChip {
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: #23274a;
+    font-size: 13px;
+    font-weight: 600;
+}
+#deviceChip[kind="ok"] { color: #7ee2a8; }
+#deviceChip[kind="fail"] { color: #ff8f8f; }
+#deviceChip[kind="neutral"] { color: #8b90b3; }
+
+/* ---------- page ---------- */
+#pageTitle { font-size: 28px; font-weight: 800; }
+#muted { color: #6b6f8a; }
+#key { color: #6b6f8a; font-weight: 600; }
+#value { font-family: monospace; font-size: 13px; }
+#bigValue { font-size: 20px; font-weight: 700; }
+#danger { color: #c62f3a; font-weight: 600; }
+#dangerBox {
+    background: #fdecee; color: #a3202c; border-radius: 10px; padding: 12px 14px; font-weight: 600;
+}
+#warnBox {
+    background: #fff5e0; color: #8a5a00; border-radius: 10px; padding: 12px 14px; font-weight: 600;
+}
+#link { font-weight: 600; }
+QLabel a { color: #5b5bf0; }
+
+#card {
+    background: #ffffff;
+    border: 1px solid #e6e8f2;
+    border-radius: 16px;
+}
+#cardTitle { font-size: 17px; font-weight: 700; }
+#code {
+    font-family: monospace;
+    font-size: 13px;
+    background: #f1f2f8;
+    border: 1px solid #e2e4ef;
+    border-radius: 8px;
+    padding: 8px 10px;
+}
+
+/* ---------- pills and steps ---------- */
+#pill {
+    border-radius: 11px;
+    padding: 3px 11px;
+    font-size: 12px;
+    font-weight: 700;
+}
+#pill[kind="ok"]      { background: #e3f7ec; color: #17804a; }
+#pill[kind="warn"]    { background: #fff2d9; color: #9a6400; }
+#pill[kind="fail"]    { background: #fde6e8; color: #b42332; }
+#pill[kind="neutral"] { background: #eceef6; color: #555a78; }
+
+#stepNum {
+    border-radius: 15px;
+    font-weight: 800;
+    background: #eceef6;
+    color: #555a78;
+}
+#stepNum[kind="ok"]   { background: #22a861; color: #ffffff; }
+#stepNum[kind="fail"] { background: #d63b48; color: #ffffff; }
+#stepTitle { font-size: 15px; font-weight: 700; }
+
+/* ---------- buttons ---------- */
+QPushButton {
+    border-radius: 10px;
+    padding: 9px 18px;
+    font-weight: 700;
+    border: 1px solid #d9dcea;
+    background: #ffffff;
+}
+QPushButton:hover { background: #f3f4fb; }
+QPushButton[kind="primary"] { background: #5b5bf0; border: 1px solid #5b5bf0; color: #ffffff; }
+QPushButton[kind="primary"]:hover { background: #4a4ae0; }
+QPushButton[kind="danger"] { background: #d63b48; border: 1px solid #d63b48; color: #ffffff; }
+QPushButton[kind="danger"]:hover { background: #c22f3c; }
+QPushButton[kind="ghost"] { background: transparent; border: none; color: #5b5bf0; padding: 9px 10px; }
+QPushButton[kind="ghost"]:hover { background: #ececfd; }
+QPushButton:disabled, QPushButton[kind="primary"]:disabled, QPushButton[kind="danger"]:disabled {
+    background: #eceef4; border: 1px solid #eceef4; color: #a6a9bf;
+}
+QPushButton[kind="ghost"]:disabled { background: transparent; border: none; color: #b3b5c8; }
+
+/* ---------- lists, checkboxes ---------- */
+QTreeWidget {
+    border: 1px solid #e6e8f2;
+    border-radius: 10px;
+    background: #ffffff;
+    padding: 4px;
+}
+QTreeWidget::item { padding: 6px 4px; }
+QTreeWidget::item:selected { background: #ececfd; color: #1d2033; }
+QHeaderView::section {
+    background: #ffffff;
+    border: none;
+    border-bottom: 1px solid #e6e8f2;
+    padding: 6px 4px;
+    font-weight: 700;
+    color: #6b6f8a;
+}
+QCheckBox { spacing: 8px; }
+
+/* ---------- activity panel ---------- */
+#activity {
+    background: #ffffff;
+    border-top: 1px solid #e6e8f2;
+}
+#activityStatus { font-weight: 700; }
+QProgressBar { border: none; border-radius: 3px; background: #eceef6; }
+QProgressBar::chunk { border-radius: 3px; background: #5b5bf0; }
+#log {
+    font-family: monospace;
+    font-size: 12px;
+    background: #171a2e;
+    color: #d6d9f0;
+    border: none;
+    border-radius: 10px;
+    padding: 8px;
+}

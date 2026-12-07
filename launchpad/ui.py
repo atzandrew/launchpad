@@ -1,0 +1,1265 @@
+"""Launchpad Qt user interface."""
+
+import json
+import os
+import re
+import shutil
+import sys
+
+from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtGui import QDesktopServices, QFont, QFontDatabase, QGuiApplication, QIcon, QTextCursor
+from PySide6.QtWidgets import (
+    QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QDialog, QDialogButtonBox, QFileDialog,
+    QFrame, QHBoxLayout, QHeaderView, QLabel, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar,
+    QPushButton, QScrollArea, QSizePolicy, QStackedWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout,
+    QWidget,
+)
+
+from . import core
+
+ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+CONNECT_TIMEOUT_MS = 120_000
+
+
+def resource(*parts):
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    if getattr(sys, "_MEIPASS", None):
+        base = os.path.join(base, "launchpad")
+    return os.path.join(base, *parts)
+
+
+# ================================================================ jobs
+
+class StepError(Exception):
+    pass
+
+
+class MtkStep:
+    """Run one mtk command.
+
+    guard: stop at once if mtk starts waiting for a fresh device (session lost).
+    connect: this step may catch a device; time out if none shows up.
+    on_done(output_text): may raise StepError.
+    """
+
+    def __init__(self, label, args, guard=True, connect=False, cancellable=False, on_done=None,
+                 before=None, after=None):
+        self.label = label
+        self.args = args
+        self.guard = guard
+        self.connect = connect
+        self.cancellable = cancellable or connect
+        self.on_done = on_done
+        self.before = before
+        self.after = after
+
+
+class PyStep:
+    """Run fn(report, cancelled) in a worker thread. report(text, done, total)."""
+
+    def __init__(self, label, fn, cancellable=True):
+        self.label = label
+        self.fn = fn
+        self.cancellable = cancellable
+
+
+class _Worker(QThread):
+    report = Signal(str, object, object)
+    failed = Signal(str)
+
+    def __init__(self, fn):
+        super().__init__()
+        self.fn = fn
+        self.cancel_flag = False
+
+    def run(self):
+        try:
+            self.fn(lambda t="", d=None, n=None: self.report.emit(t, d, n), lambda: self.cancel_flag)
+        except InterruptedError:
+            self.failed.emit("Cancelled.")
+        except Exception as e:  # noqa: BLE001  (shown to the user)
+            self.failed.emit(str(e) or e.__class__.__name__)
+
+
+class Runner(QObject):
+    """Runs a job (a list of steps) one step at a time."""
+
+    line = Signal(str, bool)          # text, replace previous line
+    status = Signal(str)               # current step label
+    progress = Signal(object, object)  # done, total (None = busy)
+    cancellable = Signal(bool)
+    finished = Signal(bool, str)       # ok, message
+    busy = Signal(bool)
+
+    def __init__(self, app_state):
+        super().__init__()
+        self.app = app_state
+        self.steps = []
+        self.step = None
+        self.proc = None
+        self.worker = None
+        self.output = []
+        self._partial = ""
+        self._replace = False
+        self._failed = None
+        self.connect_timer = QTimer(self)
+        self.connect_timer.setSingleShot(True)
+        self.connect_timer.timeout.connect(self._connect_timeout)
+        self.on_finish = None
+
+    def running(self):
+        return self.step is not None
+
+    def start(self, title, steps, on_finish=None):
+        if self.running():
+            return False
+        self.steps = list(steps)
+        self.on_finish = on_finish
+        self.busy.emit(True)
+        self.line.emit(f"— {title} —", False)
+        self._next()
+        return True
+
+    def cancel(self):
+        if not self.step or not self.step.cancellable:
+            return
+        self._failed = "Cancelled."
+        if self.proc:
+            self.proc.kill()
+        if self.worker:
+            self.worker.cancel_flag = True
+
+    # -------------------------------------------------- internals
+
+    def _next(self):
+        if not self.steps:
+            self._end(True, "Done.")
+            return
+        self.step = self.steps.pop(0)
+        self._failed = None
+        self.status.emit(self.step.label)
+        self.progress.emit(None, None)
+        self.cancellable.emit(self.step.cancellable)
+        if isinstance(self.step, MtkStep):
+            self._start_mtk()
+        else:
+            self._start_py()
+
+    def _end(self, ok, msg):
+        self.step = None
+        self.proc = None
+        self.worker = None
+        self.connect_timer.stop()
+        self.cancellable.emit(False)
+        self.line.emit(("✓ " if ok else "✗ ") + msg, False)
+        self.busy.emit(False)
+        cb, self.on_finish = self.on_finish, None
+        if cb:
+            cb(ok, msg)
+        self.finished.emit(ok, msg)
+
+    def _start_mtk(self):
+        cmd = self.app.mtk_cmd
+        if not cmd:
+            self._end(False, "mtkclient not found.")
+            return
+        try:
+            if self.step.before:
+                self.step.before()
+        except Exception as e:  # noqa: BLE001
+            self._end(False, str(e))
+            return
+        self.output = []
+        self._partial = ""
+        self._replace = False
+        self.line.emit("$ mtk " + " ".join(self.step.args), False)
+        p = QProcess(self)
+        p.setProgram(cmd[0])
+        p.setArguments(cmd[1:] + self.step.args)
+        p.setWorkingDirectory(self.app.paths.session)
+        env = QProcessEnvironment()
+        for k, v in core.mtk_env().items():
+            env.insert(k, v)
+        p.setProcessEnvironment(env)
+        p.setProcessChannelMode(QProcess.MergedChannels)
+        if core.SYSTEM == "Windows" and hasattr(p, "setCreateProcessArgumentsModifier"):
+            def _no_window(args):
+                args.flags |= 0x08000000  # CREATE_NO_WINDOW
+            p.setCreateProcessArgumentsModifier(_no_window)
+        p.readyRead.connect(self._read)
+        p.finished.connect(self._mtk_done)
+        p.errorOccurred.connect(self._mtk_error)
+        self.proc = p
+        p.start()
+
+    def _read(self):
+        data = bytes(self.proc.readAll()).decode("utf-8", errors="replace")
+        data = ANSI.sub("", data)
+        for piece in re.split(r"(\r\n|\n|\r)", data):
+            if piece in ("\n", "\r\n", "\r"):
+                self._commit(piece == "\r")
+            else:
+                self._partial += piece
+
+    def _commit(self, carriage):
+        text = self._partial
+        self._partial = ""
+        if not text.strip():
+            self._replace = self._replace and carriage
+            return
+        self.output.append(text)
+        self.line.emit(text, self._replace)
+        self._replace = carriage
+        self._watch(text)
+
+    def _watch(self, text):
+        if core.WAITING_FOR_DEVICE in text:
+            if self.step.guard:
+                self._failed = ("The device session was lost (mtk is waiting for a new device). "
+                                "Nothing was written. Connect again.")
+                self.app.session_lost()
+                self.proc.kill()
+            elif self.step.connect:
+                self.status.emit("Waiting for the Cosmo: plug it in now (switched off)")
+                self.connect_timer.start(CONNECT_TIMEOUT_MS)
+        elif self.connect_timer.isActive() and text.strip(" .") != "":
+            self.connect_timer.stop()
+            self.status.emit(self.step.label)
+
+    def _connect_timeout(self):
+        if self.proc:
+            self._failed = ("No device found. Unplug the Cosmo, hold the power key for about 10 s "
+                            "to switch it fully off, and try again.")
+            self.proc.kill()
+
+    def _mtk_error(self, err):
+        if err == QProcess.FailedToStart:
+            self._failed = self._failed or "mtk could not be started."
+            self._mtk_done(-1, QProcess.CrashExit)
+
+    def _mtk_done(self, code, status):
+        if self.proc is None:
+            return
+        if self._partial:
+            self._commit(False)
+        self.connect_timer.stop()
+        step = self.step
+        self.proc = None
+        try:
+            if step.after:
+                step.after()
+        except Exception as e:  # noqa: BLE001
+            self._failed = self._failed or str(e)
+        if self._failed:
+            self._end(False, self._failed)
+            return
+        if status != QProcess.NormalExit or code != 0:
+            self._end(False, f"mtk stopped with an error (exit code {code}). See the log.")
+            return
+        if step.on_done:
+            try:
+                step.on_done("\n".join(self.output))
+            except StepError as e:
+                self._end(False, str(e))
+                return
+        self._next()
+
+    def _start_py(self):
+        w = _Worker(self.step.fn)
+        w.report.connect(self._py_report)
+        w.failed.connect(self._py_failed)
+        w.finished.connect(self._py_done)
+        self.worker = w
+        w.start()
+
+    def _py_report(self, text, done, total):
+        if text:
+            self.line.emit(text, False)
+        if done is not None:
+            self.progress.emit(done, total)
+
+    def _py_failed(self, msg):
+        self._failed = msg
+
+    def _py_done(self):
+        if self.worker is None:
+            return
+        self.worker = None
+        if self._failed:
+            self._end(False, self._failed)
+        else:
+            self._next()
+
+
+# ================================================================ app state
+
+class AppState(QObject):
+    changed = Signal()
+
+    def __init__(self):
+        super().__init__()
+        self.paths = core.Paths()
+        self.config = core.Config(self.paths.config)
+        self.checks = []
+        self.mtk_cmd = None
+        self.mtk_ver = ""
+        self.device = None      # identity dict while connected
+        self.partitions = {}
+        self.gpt_text = ""
+        self.screen = None      # ("nt36672"|..., details)
+        self.release = None     # latest release info from GitHub
+        self.release_error = ""
+
+    def run_checks(self):
+        mtk_check, cmd = core.check_mtk(self.config)
+        self.mtk_cmd = cmd
+        self.mtk_ver = mtk_check.detail.split()[1] if cmd else ""
+        self.checks = [mtk_check, core.check_usb(), core.check_zstd()]
+        self.changed.emit()
+
+    @property
+    def ready(self):
+        return self.mtk_cmd is not None
+
+    def session_lost(self):
+        self.device = None
+        self.screen = None
+        self.changed.emit()
+
+    def backups(self):
+        return core.list_backups(self.paths)
+
+    def backup_of_this_unit(self):
+        if not self.device:
+            return None
+        for b in self.backups():
+            if core.same_unit(b, self.device) and not b.get("problems"):
+                return b
+        return None
+
+
+# ================================================================ widgets
+
+def card(title=None, subtitle=None):
+    frame = QFrame()
+    frame.setObjectName("card")
+    lay = QVBoxLayout(frame)
+    lay.setContentsMargins(24, 20, 24, 22)
+    lay.setSpacing(10)
+    if title:
+        t = QLabel(title)
+        t.setObjectName("cardTitle")
+        lay.addWidget(t)
+    if subtitle:
+        s = QLabel(subtitle)
+        s.setObjectName("muted")
+        s.setWordWrap(True)
+        lay.addWidget(s)
+    return frame, lay
+
+
+def button(text, kind="secondary", slot=None):
+    b = QPushButton(text)
+    b.setProperty("kind", kind)
+    b.setCursor(Qt.PointingHandCursor)
+    if slot:
+        b.clicked.connect(slot)
+    return b
+
+
+def pill(text, kind):
+    lab = QLabel(text)
+    lab.setObjectName("pill")
+    lab.setProperty("kind", kind)
+    lab.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
+    return lab
+
+
+def label(text, name=None, wrap=True, selectable=False):
+    lab = QLabel(text)
+    if name:
+        lab.setObjectName(name)
+    lab.setWordWrap(wrap)
+    if selectable:
+        lab.setTextInteractionFlags(Qt.TextSelectableByMouse)
+    return lab
+
+
+def clear_layout(lay):
+    while lay.count():
+        item = lay.takeAt(0)
+        w = item.widget()
+        if w:
+            w.deleteLater()
+        elif item.layout():
+            clear_layout(item.layout())
+
+
+def page(title, subtitle):
+    outer = QWidget()
+    scroll = QScrollArea()
+    scroll.setWidgetResizable(True)
+    scroll.setFrameShape(QFrame.NoFrame)
+    inner = QWidget()
+    inner.setObjectName("page")
+    lay = QVBoxLayout(inner)
+    lay.setContentsMargins(36, 30, 36, 30)
+    lay.setSpacing(18)
+    h = QLabel(title)
+    h.setObjectName("pageTitle")
+    lay.addWidget(h)
+    s = QLabel(subtitle)
+    s.setObjectName("muted")
+    s.setWordWrap(True)
+    lay.addWidget(s)
+    scroll.setWidget(inner)
+    v = QVBoxLayout(outer)
+    v.setContentsMargins(0, 0, 0, 0)
+    v.addWidget(scroll)
+    return outer, lay
+
+
+STATUS_TEXT = {"ok": "Ready", "warn": "Check", "fail": "Missing"}
+
+
+# ---------------------------------------------------------------- Setup page
+
+class SetupPage(QWidget):
+    def __init__(self, app, win):
+        super().__init__()
+        self.app, self.win = app, win
+        outer, self.lay = page("Setup", "Launchpad uses mtkclient to talk to the Cosmo over USB. "
+                                        "It never installs anything itself: when something is "
+                                        "missing, it shows you how to get it.")
+        QVBoxLayout(self).addWidget(outer)
+        self.layout().setContentsMargins(0, 0, 0, 0)
+        self.list = QVBoxLayout()
+        self.list.setSpacing(14)
+        self.lay.addLayout(self.list)
+        row = QHBoxLayout()
+        row.addWidget(button("Check again", "secondary", self.app.run_checks))
+        row.addWidget(button("Locate mtk…", "secondary", self.locate))
+        row.addStretch()
+        row.addWidget(button("Open data folder", "ghost",
+                             lambda: core.open_folder(self.app.paths.root)))
+        self.lay.addLayout(row)
+        self.lay.addStretch()
+        app.changed.connect(self.refresh)
+
+    def locate(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Locate mtk or mtk.py", os.path.expanduser("~"))
+        if path:
+            self.app.config.set("mtk_path", path)
+            self.app.run_checks()
+
+    def refresh(self):
+        clear_layout(self.list)
+        for ch in self.app.checks:
+            frame, lay = card()
+            head = QHBoxLayout()
+            t = QLabel(ch.title)
+            t.setObjectName("cardTitle")
+            head.addWidget(t)
+            head.addStretch()
+            head.addWidget(pill(STATUS_TEXT[ch.status], ch.status))
+            lay.addLayout(head)
+            lay.addWidget(label(ch.detail, "muted", selectable=True))
+            for item in ch.help:
+                kind, value = item[0], item[1]
+                if kind == "text":
+                    lay.addWidget(label(value))
+                elif kind == "cmd":
+                    r = QHBoxLayout()
+                    c = label(value, "code", selectable=True)
+                    r.addWidget(c, 1)
+                    cp = button("Copy", "ghost")
+                    cp.clicked.connect(lambda _=False, v=value: QGuiApplication.clipboard().setText(v))
+                    r.addWidget(cp)
+                    lay.addLayout(r)
+                elif kind == "link":
+                    lk = QLabel(f'<a href="{value}">{item[2]} ↗</a>')
+                    lk.setOpenExternalLinks(True)
+                    lk.setObjectName("link")
+                    lay.addWidget(lk)
+            self.list.addWidget(frame)
+
+
+# ---------------------------------------------------------------- Device page
+
+class DevicePage(QWidget):
+    def __init__(self, app, win):
+        super().__init__()
+        self.app, self.win = app, win
+        outer, lay = page("Device", "Connect once. The Cosmo then stays connected for every "
+                                    "backup, restore and install step until you press Finish.")
+        QVBoxLayout(self).addWidget(outer)
+        self.layout().setContentsMargins(0, 0, 0, 0)
+
+        self.steps_card, sl = card("How to connect")
+        for i, text in enumerate(["Switch the Cosmo off and unplug it.",
+                                  "Press Connect below. Launchpad waits for the Cosmo.",
+                                  "Plug the Cosmo in. It connects within a few seconds.",
+                                  "Nothing happens? Unplug, hold the power key for about 10 s, "
+                                  "and try again."], 1):
+            sl.addWidget(label(f"{i}.  {text}"))
+        lay.addWidget(self.steps_card)
+
+        self.info_card, self.info = card("Connected device")
+        self.info_body = QVBoxLayout()
+        self.info.addLayout(self.info_body)
+        lay.addWidget(self.info_card)
+
+        row = QHBoxLayout()
+        self.connect_btn = button("Connect", "primary", self.connect)
+        self.finish_btn = button("Finish and restart device", "secondary", self.finish)
+        self.forget_btn = button("Forget session", "ghost", self.forget)
+        for b in (self.connect_btn, self.finish_btn):
+            row.addWidget(b)
+        row.addStretch()
+        row.addWidget(self.forget_btn)
+        lay.addLayout(row)
+        lay.addStretch()
+        app.changed.connect(self.refresh)
+        win.runner.busy.connect(lambda _: self.refresh())
+
+    def connect(self):
+        def done(_out):
+            ident = core.read_identity(self.app.paths)
+            if not ident:
+                raise StepError("mtk connected, but left no session information.")
+            try:
+                with open(os.path.join(self.app.paths.session, "printgpt.txt"), "w",
+                          encoding="utf-8") as f:
+                    f.write(_out)
+            except OSError:
+                pass
+            self.app.gpt_text = _out
+            self.app.partitions = core.parse_gpt(_out)
+            self.app.device = ident
+            self.app.screen = None
+            self.app.changed.emit()
+        self.win.runner.start("Connect", [MtkStep("Connecting", ["printgpt"], guard=False,
+                                                  connect=True, on_done=done)])
+
+    def finish(self):
+        def after():
+            core.forget_session(self.app.paths)
+            self.app.session_lost()
+        self.win.runner.start("Finish", [MtkStep("Restarting the device", ["reset"], after=after)],
+                              on_finish=lambda ok, _m: ok and QMessageBox.information(
+                                  self, "Finished", "The Cosmo is restarting. You can unplug it now."))
+
+    def forget(self):
+        core.forget_session(self.app.paths)
+        self.app.session_lost()
+
+    def refresh(self):
+        clear_layout(self.info_body)
+        busy = self.win.runner.running()
+        dev = self.app.device
+        if not dev:
+            self.info_body.addWidget(label("No device connected.", "muted"))
+        else:
+            head = QHBoxLayout()
+            name = "Cosmo Communicator" if dev["is_cosmo"] else "Unsupported device"
+            t = QLabel(name)
+            t.setObjectName("bigValue")
+            head.addWidget(t)
+            head.addStretch()
+            head.addWidget(pill("Connected" if dev["is_cosmo"] else "Not a Cosmo",
+                                "ok" if dev["is_cosmo"] else "fail"))
+            self.info_body.addLayout(head)
+            rows = [("Chip", f"0x{dev['hwcode']:x}" + ("  (MT6771)" if dev["is_cosmo"] else "")
+                     if dev["hwcode"] is not None else "unknown"),
+                    ("Unit ID (MEID)", dev["meid"] or "not reported"),
+                    ("SoC ID", dev["socid"] or "not reported"),
+                    ("Storage", core.human_size(dev["flashsize"]) if dev.get("flashsize") else "unknown"),
+                    ("Partitions", str(len(self.app.partitions)))]
+            for k, v in rows:
+                r = QHBoxLayout()
+                kl = QLabel(k)
+                kl.setObjectName("key")
+                kl.setFixedWidth(150)
+                r.addWidget(kl)
+                r.addWidget(label(v, "value", selectable=True), 1)
+                self.info_body.addLayout(r)
+            if not dev["is_cosmo"]:
+                self.info_body.addWidget(label("Launchpad only supports the Cosmo. It will not "
+                                               "write anything to this device.", "danger"))
+        self.connect_btn.setEnabled(self.app.ready and not busy and not dev)
+        self.finish_btn.setEnabled(self.app.ready and not busy and bool(dev))
+        self.forget_btn.setEnabled(not busy)
+
+
+# ---------------------------------------------------------------- Backups page
+
+class BackupsPage(QWidget):
+    def __init__(self, app, win):
+        super().__init__()
+        self.app, self.win = app, win
+        outer, lay = page("Backups", "A backup holds this unit's own data that cannot be "
+                                     "downloaded anywhere: IMEI, Wi-Fi and Bluetooth addresses, "
+                                     "radio and sensor calibration. Copy backups to a second place, "
+                                     "and never share them.")
+        QVBoxLayout(self).addWidget(outer)
+        self.layout().setContentsMargins(0, 0, 0, 0)
+
+        new_card, nl = card("New backup", "Reads every partition except userdata (your files). "
+                                          "Takes a while.")
+        self.userdata_cb = QCheckBox("Also back up userdata (tens of GB, much slower)")
+        nl.addWidget(self.userdata_cb)
+        r = QHBoxLayout()
+        self.backup_btn = button("Back up now", "primary", self.backup)
+        r.addWidget(self.backup_btn)
+        r.addStretch()
+        nl.addLayout(r)
+        lay.addWidget(new_card)
+
+        list_card, ll = card("Saved backups")
+        self.tree = QTreeWidget()
+        self.tree.setHeaderLabels(["Date", "Unit", "This device", "Size", "Userdata", "Checks"])
+        self.tree.setRootIsDecorated(False)
+        self.tree.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.tree.header().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.tree.setMinimumHeight(220)
+        self.tree.itemSelectionChanged.connect(self.refresh_buttons)
+        ll.addWidget(self.tree)
+        r2 = QHBoxLayout()
+        self.restore_btn = button("Restore…", "secondary", self.restore)
+        self.open_btn = button("Open folder", "ghost", self.open_selected)
+        r2.addWidget(self.restore_btn)
+        r2.addStretch()
+        r2.addWidget(self.open_btn)
+        ll.addLayout(r2)
+        lay.addWidget(list_card)
+        lay.addStretch()
+        app.changed.connect(self.refresh)
+        win.runner.busy.connect(lambda _: self.refresh())
+
+    def selected(self):
+        items = self.tree.selectedItems()
+        return items[0].data(0, Qt.UserRole) if items else None
+
+    def refresh(self):
+        keep = self.selected()
+        keep_name = keep["name"] if keep else None
+        self.tree.clear()
+        for b in self.app.backups():
+            created = b.get("created", "").replace("T", "  ")
+            match = core.same_unit(b, self.app.device) if self.app.device else None
+            this = {True: "Yes", False: "No", None: "—"}[match]
+            checks = "OK" if not b.get("problems") else f"{len(b['problems'])} problem(s)"
+            it = QTreeWidgetItem([created, core.unit_label(b), this, core.human_size(b["total_size"]),
+                                  "Yes" if b.get("userdata") else "No", checks])
+            it.setData(0, Qt.UserRole, b)
+            if b.get("problems"):
+                it.setToolTip(5, "\n".join(b["problems"]))
+            self.tree.addTopLevelItem(it)
+            if b["name"] == keep_name:
+                it.setSelected(True)
+        self.refresh_buttons()
+
+    def refresh_buttons(self):
+        busy = self.win.runner.running()
+        dev = self.app.device
+        can_write = self.app.ready and not busy and bool(dev) and dev["is_cosmo"]
+        self.backup_btn.setEnabled(self.app.ready and not busy and bool(dev))
+        self.restore_btn.setEnabled(can_write and self.selected() is not None)
+        self.open_btn.setEnabled(self.selected() is not None)
+
+    def open_selected(self):
+        b = self.selected()
+        if b:
+            core.open_folder(b["path"])
+
+    def backup(self):
+        app = self.app
+        ident = dict(app.device)
+        userdata = self.userdata_cb.isChecked()
+        bdir = core.new_backup_dir(app.paths, ident)
+        state_copy = os.path.join(bdir, ".state")
+
+        # mtk looks for its session in the backup folder during `rl`.
+        def before():
+            shutil.copy2(app.paths.state_file, state_copy)
+
+        def after():
+            if os.path.exists(state_copy):
+                os.replace(state_copy, app.paths.state_file)
+            stray = os.path.join(bdir, "hwparam.json")
+            if os.path.exists(stray):
+                os.remove(stray)
+
+        def check(report, cancelled):
+            ok, problems = core.finish_backup(bdir, ident, app.gpt_text, app.mtk_ver, userdata,
+                                              progress=lambda t: report(t))
+            if not ok:
+                raise RuntimeError("Backup finished with problems: " + "; ".join(problems))
+
+        args = ["rl", bdir] + ([] if userdata else ["--skip", "userdata"])
+        self.win.runner.start("Backup", [
+            MtkStep("Reading partitions", args, before=before, after=after),
+            PyStep("Checking the backup", check, cancellable=False),
+        ], on_finish=lambda ok, m: app.changed.emit())
+
+    def restore(self):
+        b = self.selected()
+        if b:
+            RestoreDialog(self.app, self.win, b, self).exec()
+
+
+class RestoreDialog(QDialog):
+    def __init__(self, app, win, backup, parent):
+        super().__init__(parent)
+        self.app, self.win, self.backup = app, win, backup
+        self.setWindowTitle("Restore backup")
+        self.setMinimumWidth(560)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(24, 22, 24, 20)
+        lay.setSpacing(10)
+        t = QLabel("Restore " + backup.get("created", "").replace("T", "  "))
+        t.setObjectName("cardTitle")
+        lay.addWidget(t)
+
+        self.match = core.same_unit(backup, app.device)
+        if self.match is False:
+            lay.addWidget(label("⚠  This backup is from a different Cosmo (unit "
+                                f"{core.unit_label(backup)}, connected unit "
+                                f"{core.unit_label(app.device)}). Restoring its per-unit partitions "
+                                "copies that unit's IMEI and Wi-Fi/Bluetooth addresses onto this one.",
+                                "dangerBox"))
+        elif self.match is None:
+            lay.addWidget(label("⚠  Launchpad cannot tell whether this backup is from the "
+                                "connected Cosmo.", "warnBox"))
+
+        names = list(backup.get("partitions", {}))
+        default, per_unit, other = core.classify_partitions(names)
+        self.boxes = {}
+        lay.addWidget(label("Partitions to write", "key"))
+        for n in default:
+            self._box(lay, n, True)
+        adv = QCheckBox("Show advanced partitions")
+        lay.addWidget(adv)
+        self.adv_area = QWidget()
+        al = QVBoxLayout(self.adv_area)
+        al.setContentsMargins(18, 0, 0, 0)
+        al.addWidget(label("Unique to one unit (IMEI, addresses, calibration):", "muted"))
+        for n in per_unit:
+            self._box(al, n, False)
+        al.addWidget(label("Bootloader and system partitions. Writing the wrong ones can stop "
+                           "the Cosmo from starting:", "muted"))
+        grid = QScrollArea()
+        grid.setWidgetResizable(True)
+        grid.setMaximumHeight(200)
+        gw = QWidget()
+        gl = QVBoxLayout(gw)
+        for n in other:
+            self._box(gl, n, False)
+        grid.setWidget(gw)
+        al.addWidget(grid)
+        self.adv_area.setVisible(False)
+        adv.toggled.connect(self.adv_area.setVisible)
+        lay.addWidget(self.adv_area)
+
+        self.confirm = QCheckBox("I understand this overwrites the selected partitions"
+                                 + (" with another unit's data" if self.match is False else ""))
+        lay.addWidget(self.confirm)
+        bb = QDialogButtonBox()
+        self.go = button("Restore anyway" if self.match is False else "Restore",
+                         "danger" if self.match is False else "primary")
+        bb.addButton(self.go, QDialogButtonBox.AcceptRole)
+        bb.addButton(button("Cancel", "ghost"), QDialogButtonBox.RejectRole)
+        bb.accepted.connect(self.run)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+        self.confirm.toggled.connect(self.update_go)
+        self.update_go()
+
+    def _box(self, lay, name, checked):
+        size = self.backup["partitions"][name]["size"]
+        cb = QCheckBox(f"{name}   ({core.human_size(size)})")
+        cb.setChecked(checked)
+        cb.toggled.connect(self.update_go)
+        lay.addWidget(cb)
+        self.boxes[name] = cb
+
+    def chosen(self):
+        return [n for n, cb in self.boxes.items() if cb.isChecked()]
+
+    def update_go(self):
+        self.go.setEnabled(self.confirm.isChecked() and bool(self.chosen()))
+
+    def run(self):
+        app, b = self.app, self.backup
+        names = self.chosen()
+        files = [os.path.join(b["path"], b["partitions"][n]["file"]) for n in names]
+        for n, f in zip(names, files):
+            dev_part = app.partitions.get(n)
+            if dev_part and os.path.getsize(f) > dev_part["size"]:
+                QMessageBox.critical(self, "Restore", f"{n}: the backup file is larger than the "
+                                                      "partition on this device. Nothing was written.")
+                return
+
+        def verify(report, cancelled):
+            for n, f in zip(names, files):
+                report(f"Verifying {n}")
+                got = core.sha256_file(f, lambda d, t: report("", d, t))
+                if got != b["partitions"][n]["sha256"]:
+                    raise RuntimeError(f"{n}.bin does not match its checksum. Nothing was written.")
+
+        self.win.runner.start("Restore", [
+            PyStep("Verifying backup files", verify),
+            MtkStep("Writing " + ", ".join(names), ["w", ",".join(names), ",".join(files)]),
+        ])
+        self.accept()
+
+
+# ---------------------------------------------------------------- Install page
+
+class InstallPage(QWidget):
+    def __init__(self, app, win):
+        super().__init__()
+        self.app, self.win = app, win
+        self.unlocked_ack = False
+        outer, lay = page("Install", "Installs the latest Debian release for the Cosmo. This "
+                                     "erases the data partition: apps, photos, messages, files.")
+        QVBoxLayout(self).addWidget(outer)
+        self.layout().setContentsMargins(0, 0, 0, 0)
+
+        rel_card, rl = card("Release")
+        self.rel_body = QVBoxLayout()
+        rl.addLayout(self.rel_body)
+        r = QHBoxLayout()
+        self.check_btn = button("Check for the latest release", "secondary", self.fetch)
+        self.dl_btn = button("Download", "primary", self.download)
+        r.addWidget(self.check_btn)
+        r.addWidget(self.dl_btn)
+        r.addStretch()
+        rl.addLayout(r)
+        lay.addWidget(rel_card)
+
+        steps_card, sl = card("Steps", "Connect the Cosmo on the Device page first.")
+        self.step_rows = QVBoxLayout()
+        self.step_rows.setSpacing(12)
+        sl.addLayout(self.step_rows)
+        lay.addWidget(steps_card)
+        lay.addStretch()
+        app.changed.connect(self.refresh)
+        win.runner.busy.connect(lambda _: self.refresh())
+
+    # -------------------------------------------------- release
+
+    def fetch(self):
+        def work(report, cancelled):
+            report("Asking GitHub for the latest release")
+            try:
+                self.app.release = core.fetch_latest_release()
+                self.app.release_error = ""
+            except Exception as e:  # noqa: BLE001
+                self.app.release_error = str(e)
+                raise
+        self.win.runner.start("Check for release", [PyStep("Checking GitHub", work)],
+                              on_finish=lambda ok, m: self.app.changed.emit())
+
+    def local(self):
+        rel = self.app.release
+        return core.local_release(self.app.paths, rel["tag"]) if rel else None
+
+    def download(self):
+        app, rel = self.app, self.app.release
+        d = core.release_dir(app.paths, rel["tag"])
+        a = rel["assets"]
+        need = sum(x["size"] for x in a.values())
+        zst = os.path.join(d, a["rootfs"]["name"])
+        img = zst[:-4]
+
+        def fetch(report, cancelled):
+            est = need + 4 * a["rootfs"]["size"]
+            if core.free_space(d) < est:
+                raise RuntimeError(f"Not enough free space: about {core.human_size(est)} needed in {d}.")
+            for role in ("sums", "boot", "dtbo", "rootfs"):
+                x = a[role]
+                path = os.path.join(d, x["name"])
+                if os.path.exists(path) and os.path.getsize(path) == x["size"]:
+                    continue
+                if role == "rootfs" and os.path.exists(img):
+                    continue
+                report(f"Downloading {x['name']} ({core.human_size(x['size'])})")
+                core.download(x["url"], path, lambda dn, t: report("", dn, t), cancelled)
+
+        def verify(report, cancelled):
+            sums = core.parse_sums(os.path.join(d, a["sums"]["name"]))
+            for role in ("boot", "dtbo", "rootfs"):
+                name = a[role]["name"]
+                if role == "rootfs" and not os.path.exists(zst) and os.path.exists(img):
+                    continue
+                if name not in sums:
+                    raise RuntimeError(f"{name} is not listed in SHA256SUMS.")
+                report(f"Checking {name}")
+                if core.sha256_file(os.path.join(d, name), lambda dn, t: report("", dn, t)) != sums[name]:
+                    os.remove(os.path.join(d, name))
+                    raise RuntimeError(f"{name} does not match SHA256SUMS. It was deleted; "
+                                       "download again.")
+
+        def unpack(report, cancelled):
+            if not os.path.exists(img):
+                if not core.zstd_available():
+                    raise RuntimeError("zstd is needed to unpack the image. See the Setup page.")
+                report(f"Unpacking {a['rootfs']['name']}")
+                core.decompress_zstd(zst, img, lambda dn, t: report("", dn, t), cancelled)
+                os.remove(zst)
+            with open(os.path.join(d, "ready.json"), "w", encoding="utf-8") as f:
+                json.dump({"tag": rel["tag"], "boot": os.path.join(d, a["boot"]["name"]),
+                           "dtbo": os.path.join(d, a["dtbo"]["name"]), "rootfs": img}, f, indent=2)
+
+        self.win.runner.start("Download " + rel["tag"], [
+            PyStep("Downloading", fetch), PyStep("Verifying", verify), PyStep("Unpacking", unpack),
+        ], on_finish=lambda ok, m: app.changed.emit())
+
+    # -------------------------------------------------- steps
+
+    def screen_check(self):
+        path = os.path.join(self.app.paths.session, "expdb.bin")
+
+        def done(_out):
+            self.app.screen = core.screen_check(path)
+            self.app.changed.emit()
+        self.win.runner.start("Screen check", [MtkStep("Reading the screen ID", ["r", "expdb", path],
+                                                       on_done=done)])
+
+    def unlock(self):
+        if QMessageBox.warning(
+                self, "Unlock the bootloader",
+                "The Cosmo only starts a system that is not Planet's after the bootloader is "
+                "unlocked.\n\nFrom now on it shows an \"orange state\" warning for a few seconds at "
+                "every start. That is normal.\n\nUnlock now?",
+                QMessageBox.Yes | QMessageBox.Cancel) != QMessageBox.Yes:
+            return
+
+        def done(_out):
+            self.unlocked_ack = True
+        self.win.runner.start("Unlock", [MtkStep("Unlocking the bootloader", ["da", "seccfg", "unlock"],
+                                                 on_done=done)],
+                              on_finish=lambda ok, m: self.refresh())
+
+    def install(self):
+        loc = self.local()
+        box = QMessageBox(QMessageBox.Warning, "Install",
+                          f"Write {self.app.release['tag']} to the Cosmo?\n\nThis erases the data "
+                          "partition: apps, photos, messages, files. Writing takes several minutes.",
+                          QMessageBox.Cancel, self)
+        go = box.addButton("Erase and install", QMessageBox.AcceptRole)
+        box.exec()
+        if box.clickedButton() is not go:
+            return
+        files = [loc["boot"], loc["dtbo"], loc["rootfs"]]
+
+        def finished(ok, _m):
+            if not ok:
+                QMessageBox.warning(self, "Install", "The install stopped part way. Press Install "
+                                                     "again to retry: it writes the same files.")
+        self.win.runner.start("Install", [MtkStep("Writing boot, dtbo and userdata",
+                                                  ["w", "boot,dtbo,userdata", ",".join(files)])],
+                              on_finish=finished)
+
+    def refresh(self):
+        app = self.app
+        busy = self.win.runner.running()
+        rel = app.release
+        loc = self.local()
+        clear_layout(self.rel_body)
+        if rel:
+            head = QHBoxLayout()
+            t = QLabel(rel["name"])
+            t.setObjectName("bigValue")
+            head.addWidget(t)
+            head.addStretch()
+            head.addWidget(pill("Downloaded" if loc else "Not downloaded", "ok" if loc else "neutral"))
+            self.rel_body.addLayout(head)
+            when = rel["published"][:10]
+            size = sum(x["size"] for x in rel["assets"].values())
+            self.rel_body.addWidget(label(f"Published {when}  ·  download {core.human_size(size)}",
+                                          "muted"))
+            lk = QLabel(f'<a href="{rel["url"]}">Release notes ↗</a>')
+            lk.setOpenExternalLinks(True)
+            self.rel_body.addWidget(lk)
+            if rel["missing"]:
+                self.rel_body.addWidget(label("This release is missing files Launchpad needs: "
+                                              + ", ".join(rel["missing"]), "danger"))
+        elif app.release_error:
+            self.rel_body.addWidget(label("Could not reach GitHub: " + app.release_error, "danger"))
+        else:
+            self.rel_body.addWidget(label("Not checked yet.", "muted"))
+        self.check_btn.setEnabled(app.ready and not busy)
+        self.dl_btn.setEnabled(app.ready and not busy and bool(rel) and not rel["missing"] and not loc)
+
+        clear_layout(self.step_rows)
+        dev = app.device
+        cosmo = bool(dev) and dev["is_cosmo"]
+        can = app.ready and not busy and cosmo
+        scr = app.screen
+        backup = app.backup_of_this_unit()
+
+        def row(n, title, state, kind, detail, btn=None):
+            r = QHBoxLayout()
+            num = QLabel(str(n))
+            num.setObjectName("stepNum")
+            num.setProperty("kind", kind)
+            num.setAlignment(Qt.AlignCenter)
+            num.setFixedSize(30, 30)
+            r.addWidget(num, 0, Qt.AlignTop)
+            col = QVBoxLayout()
+            col.setSpacing(2)
+            tl = QHBoxLayout()
+            tt = QLabel(title)
+            tt.setObjectName("stepTitle")
+            tl.addWidget(tt)
+            tl.addWidget(pill(state, kind))
+            tl.addStretch()
+            col.addLayout(tl)
+            col.addWidget(label(detail, "muted"))
+            r.addLayout(col, 1)
+            if btn:
+                r.addWidget(btn, 0, Qt.AlignVCenter)
+            self.step_rows.addLayout(r)
+
+        if scr is None:
+            row(1, "Screen check", "To do", "neutral", "Reads which screen this Cosmo has. Changes nothing.",
+                self._b("Check screen", self.screen_check, can))
+        elif scr[0] == "nt36672":
+            row(1, "Screen check", "Supported", "ok", f"NT36672 screen ({scr[1]}).")
+        elif scr[0] == "ssd2092":
+            row(1, "Screen check", "Stop", "fail",
+                f"SSD2092 screen ({scr[1]}). Do not install the release image: it needs a kernel "
+                "built for this screen.",
+                self._link("SSD2092 guide", core.LINKS["cosmo_ssd2092"]))
+        else:
+            row(1, "Screen check", "Unknown", "fail",
+                f"No supported screen ID found ({scr[1]}). Stop, and ask on the issue tracker.")
+
+        if backup:
+            row(2, "Backup", "Done", "ok", "Backup of this unit from "
+                + backup["created"].replace("T", " ") + ".")
+        else:
+            row(2, "Backup", "Required", "neutral", "No good backup of this unit yet.",
+                self._b("Go to Backups", lambda: self.win.show_page(2), cosmo))
+
+        row(3, "Unlock bootloader", "Done" if self.unlocked_ack else "Once", "ok" if self.unlocked_ack
+            else "neutral", "Needed once per Cosmo. Already unlocked? Skip this step.",
+            None if self.unlocked_ack else self._b("Unlock…", self.unlock, can))
+
+        ready = can and scr is not None and scr[0] == "nt36672" and bool(backup) and bool(loc)
+        why = []
+        if not loc:
+            why.append("download the release")
+        if not (scr and scr[0] == "nt36672"):
+            why.append("pass the screen check")
+        if not backup:
+            why.append("make a backup")
+        row(4, "Install", "Ready" if ready else "Waiting", "ok" if ready else "neutral",
+            "Writes boot, dtbo and the Debian image." + (" First: " + ", ".join(why) + "." if why else ""),
+            self._b("Install…", self.install, ready, "primary"))
+
+        row(5, "Finish", "Last", "neutral", "Restarts the Cosmo. First start takes a little longer.",
+            self._b("Finish", self.win.device_page.finish, app.ready and not busy and bool(dev)))
+
+    def _b(self, text, slot, enabled, kind="secondary"):
+        b = button(text, kind, slot)
+        b.setEnabled(enabled)
+        return b
+
+    def _link(self, text, url):
+        b = button(text + " ↗", "ghost", lambda: QDesktopServices.openUrl(QUrl(url)))
+        return b
+
+
+# ================================================================ main window
+
+class ActivityPanel(QFrame):
+    def __init__(self, runner):
+        super().__init__()
+        self.setObjectName("activity")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 12, 20, 14)
+        lay.setSpacing(8)
+        top = QHBoxLayout()
+        self.status = QLabel("Idle")
+        self.status.setObjectName("activityStatus")
+        top.addWidget(self.status, 1)
+        self.cancel_btn = button("Cancel", "ghost", runner.cancel)
+        self.cancel_btn.setVisible(False)
+        top.addWidget(self.cancel_btn)
+        self.toggle = button("Show log", "ghost", self.toggle_log)
+        top.addWidget(self.toggle)
+        lay.addLayout(top)
+        self.bar = QProgressBar()
+        self.bar.setTextVisible(False)
+        self.bar.setFixedHeight(6)
+        self.bar.setVisible(False)
+        lay.addWidget(self.bar)
+        self.log = QPlainTextEdit()
+        self.log.setObjectName("log")
+        self.log.setReadOnly(True)
+        self.log.setMaximumBlockCount(5000)
+        self.log.setMinimumHeight(180)
+        self.log.setVisible(False)
+        lay.addWidget(self.log)
+
+        runner.line.connect(self.add_line)
+        runner.status.connect(self.status.setText)
+        runner.progress.connect(self.set_progress)
+        runner.cancellable.connect(self.cancel_btn.setVisible)
+        runner.busy.connect(self.set_busy)
+        runner.finished.connect(lambda ok, msg: self.status.setText(msg))
+
+    def toggle_log(self):
+        v = not self.log.isVisible()
+        self.log.setVisible(v)
+        self.toggle.setText("Hide log" if v else "Show log")
+
+    def add_line(self, text, replace):
+        if replace and self.log.blockCount() > 0:
+            cur = self.log.textCursor()
+            cur.movePosition(QTextCursor.End)
+            cur.select(QTextCursor.BlockUnderCursor)
+            cur.removeSelectedText()
+            cur.insertText("\n" + text if self.log.blockCount() > 1 or cur.position() > 0 else text)
+        else:
+            self.log.appendPlainText(text)
+        self.log.moveCursor(QTextCursor.End)
+
+    def set_progress(self, done, total):
+        if done is None or not total:
+            self.bar.setRange(0, 0)
+        else:
+            self.bar.setRange(0, 1000)
+            self.bar.setValue(int(done * 1000 / total))
+
+    def set_busy(self, busy):
+        self.bar.setVisible(busy)
+        if not busy:
+            self.cancel_btn.setVisible(False)
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, app):
+        super().__init__()
+        self.app = app
+        self.setWindowTitle(core.APP_NAME)
+        self.resize(1080, 760)
+        self.runner = Runner(app)
+
+        root = QWidget()
+        h = QHBoxLayout(root)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(0)
+
+        side = QFrame()
+        side.setObjectName("sidebar")
+        side.setFixedWidth(230)
+        sl = QVBoxLayout(side)
+        sl.setContentsMargins(18, 26, 18, 20)
+        sl.setSpacing(6)
+        brand = QLabel(core.APP_NAME)
+        brand.setObjectName("brand")
+        sl.addWidget(brand)
+        sub = QLabel("for Cosmo Communicator")
+        sub.setObjectName("brandSub")
+        sl.addWidget(sub)
+        sl.addSpacing(22)
+        self.nav = QButtonGroup(self)
+        self.nav_buttons = []
+        for i, name in enumerate(["Setup", "Device", "Backups", "Install"]):
+            b = QPushButton(name)
+            b.setObjectName("nav")
+            b.setCheckable(True)
+            b.setCursor(Qt.PointingHandCursor)
+            self.nav.addButton(b, i)
+            self.nav_buttons.append(b)
+            sl.addWidget(b)
+        sl.addStretch()
+        self.device_chip = QLabel()
+        self.device_chip.setObjectName("deviceChip")
+        self.device_chip.setWordWrap(True)
+        sl.addWidget(self.device_chip)
+        ver = QLabel(f"v{core.VERSION}")
+        ver.setObjectName("brandSub")
+        sl.addWidget(ver)
+        h.addWidget(side)
+
+        right = QVBoxLayout()
+        right.setContentsMargins(0, 0, 0, 0)
+        right.setSpacing(0)
+        self.stack = QStackedWidget()
+        self.setup_page = SetupPage(app, self)
+        self.device_page = DevicePage(app, self)
+        self.backups_page = BackupsPage(app, self)
+        self.install_page = InstallPage(app, self)
+        for p in (self.setup_page, self.device_page, self.backups_page, self.install_page):
+            self.stack.addWidget(p)
+        right.addWidget(self.stack, 1)
+        self.activity = ActivityPanel(self.runner)
+        right.addWidget(self.activity)
+        h.addLayout(right, 1)
+        self.setCentralWidget(root)
+
+        self.nav.idClicked.connect(self.show_page)
+        app.changed.connect(self.refresh)
+        self.runner.busy.connect(lambda _: self.refresh())
+
+    def show_page(self, i):
+        self.stack.setCurrentIndex(i)
+        self.nav_buttons[i].setChecked(True)
+
+    def refresh(self):
+        ready = self.app.ready
+        for i, b in enumerate(self.nav_buttons):
+            b.setEnabled(ready or i == 0)
+        dev = self.app.device
+        if dev:
+            self.device_chip.setText(("● Cosmo connected" if dev["is_cosmo"] else "● Unsupported device")
+                                     + f"\nunit {core.unit_label(dev)}")
+            self.device_chip.setProperty("kind", "ok" if dev["is_cosmo"] else "fail")
+        else:
+            self.device_chip.setText("○ No device")
+            self.device_chip.setProperty("kind", "neutral")
+        self.device_chip.style().unpolish(self.device_chip)
+        self.device_chip.style().polish(self.device_chip)
+
+    def closeEvent(self, ev):
+        if self.runner.running() and not self.runner.step.cancellable:
+            if QMessageBox.warning(self, core.APP_NAME, "A write is running. Closing now can leave "
+                                   "the Cosmo half written.\n\nClose anyway?",
+                                   QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
+                ev.ignore()
+                return
+        if self.runner.proc:
+            self.runner.proc.kill()
+            self.runner.proc.waitForFinished(3000)
+        ev.accept()
+
+
+def load_fonts(qapp):
+    fid = QFontDatabase.addApplicationFont(resource("fonts", "Nunito.ttf"))
+    families = QFontDatabase.applicationFontFamilies(fid) if fid >= 0 else []
+    family = families[0] if families else qapp.font().family()
+    f = QFont(family, 10)
+    qapp.setFont(f)
+    return family
+
+
+def main():
+    qapp = QApplication(sys.argv)
+    qapp.setApplicationName(core.APP_NAME)
+    family = load_fonts(qapp)
+    with open(resource("style.qss"), encoding="utf-8") as f:
+        qapp.setStyleSheet(f.read().replace("@FONT@", family))
+    icon = resource("icon.png")
+    if os.path.exists(icon):
+        qapp.setWindowIcon(QIcon(icon))
+    state = AppState()
+    win = MainWindow(state)
+    state.run_checks()
+    win.show_page(0 if not state.ready else 1)
+    win.show()
+    return qapp.exec()
