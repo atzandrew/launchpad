@@ -163,3 +163,8 @@ QProgressBar::chunk { border-radius: 3px; background: #5b5bf0; }
 #navBadge[kind="ok"]    { background: #22a861; color: #ffffff; }
 #navBadge[kind="warn"]  { background: #f0a020; color: #1d2033; }
 #navBadge[kind="ready"] { background: #7ee2a8; color: #10361f; padding: 0px 9px; }
+
+/* ---------- dialogs ---------- */
+QDialog, QMessageBox { background: #ffffff; }
+QMessageBox QLabel { font-size: 14px; }
+QToolTip { background: #1d2033; color: #ffffff; border: none; padding: 6px 8px; border-radius: 6px; }

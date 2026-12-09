@@ -7,7 +7,9 @@ import shutil
 import sys
 
 from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, Qt, QThread, QTimer, QUrl, Signal
-from PySide6.QtGui import QDesktopServices, QFont, QFontDatabase, QGuiApplication, QIcon, QTextCursor
+from PySide6.QtGui import (
+    QColor, QDesktopServices, QFont, QFontDatabase, QGuiApplication, QIcon, QPalette, QTextCursor,
+)
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QDialog, QDialogButtonBox, QFileDialog,
     QFrame, QHBoxLayout, QHeaderView, QLabel, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar,
@@ -19,6 +21,8 @@ from . import core
 
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 CONNECT_TIMEOUT_MS = 120_000
+# mtk commands that change the device.
+WRITE_COMMANDS = {"w", "wf", "wl", "wo", "e", "es", "ess", "da", "reset"}
 
 
 def resource(*parts):
@@ -1278,9 +1282,15 @@ class MainWindow(QMainWindow):
         self.device_chip.style().polish(self.device_chip)
 
     def closeEvent(self, ev):
-        if self.runner.running() and not self.runner.step.cancellable:
-            if QMessageBox.warning(self, core.APP_NAME, "A write is running. Closing now can leave "
-                                   "the Cosmo half written.\n\nClose anyway?",
+        step = self.runner.step
+        if self.runner.running() and not step.cancellable:
+            if isinstance(step, MtkStep) and step.args and step.args[0] in WRITE_COMMANDS:
+                msg = ("The Cosmo is being written to. Closing now can leave it half written, "
+                       "and it may not start.\n\nClose anyway?")
+            else:
+                msg = (f"\"{step.label}\" is still running. Closing now stops it, and its result "
+                       "(for example a backup) will be incomplete.\n\nClose anyway?")
+            if QMessageBox.warning(self, core.APP_NAME, msg,
                                    QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
                 ev.ignore()
                 return
@@ -1299,12 +1309,36 @@ def load_fonts(qapp):
     return family
 
 
-def main():
-    qapp = QApplication(sys.argv)
-    qapp.setApplicationName(core.APP_NAME)
+def apply_theme(qapp):
+    """Fixed light look, independent of the desktop's colour scheme.
+
+    Without this, dialogs take a dark system background while the style
+    sheet sets dark text, and their text disappears.
+    """
+    qapp.setStyle("Fusion")
+    pal = QPalette()
+    colors = {
+        QPalette.Window: "#f4f5fa", QPalette.WindowText: "#1d2033",
+        QPalette.Base: "#ffffff", QPalette.AlternateBase: "#f1f2f8",
+        QPalette.Text: "#1d2033", QPalette.Button: "#ffffff", QPalette.ButtonText: "#1d2033",
+        QPalette.ToolTipBase: "#1d2033", QPalette.ToolTipText: "#ffffff",
+        QPalette.Highlight: "#5b5bf0", QPalette.HighlightedText: "#ffffff",
+        QPalette.Link: "#5b5bf0", QPalette.PlaceholderText: "#8a8ea8",
+    }
+    for role, value in colors.items():
+        pal.setColor(role, QColor(value))
+    for role in (QPalette.WindowText, QPalette.Text, QPalette.ButtonText):
+        pal.setColor(QPalette.Disabled, role, QColor("#a6a9bf"))
+    qapp.setPalette(pal)
     family = load_fonts(qapp)
     with open(resource("style.qss"), encoding="utf-8") as f:
         qapp.setStyleSheet(f.read().replace("@FONT@", family))
+
+
+def main():
+    qapp = QApplication(sys.argv)
+    qapp.setApplicationName(core.APP_NAME)
+    apply_theme(qapp)
     icon = resource("icon.png")
     if os.path.exists(icon):
         qapp.setWindowIcon(QIcon(icon))
