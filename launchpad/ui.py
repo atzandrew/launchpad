@@ -18,7 +18,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QDialog, QDialogButtonBox, QFileDialog,
     QComboBox, QGridLayout,
-    QFrame, QHBoxLayout, QHeaderView, QLabel, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar,
+    QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar,
     QPushButton, QScrollArea, QSizePolicy, QStackedWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout,
     QWidget,
 )
@@ -1215,6 +1215,95 @@ class RestoreDialog(QDialog):
 
 # ---------------------------------------------------------------- Install page
 
+class CustomImagesDialog(QDialog):
+    """Pick a boot, dtbo and Debian image that are not a GitHub release (test builds)."""
+
+    ROLES = [("boot", "Boot image", "boot.img"),
+             ("dtbo", "dtbo image", "dtbo.img"),
+             ("rootfs", "Debian image", ".img or .img.zst")]
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setWindowTitle("Use my own images")
+        self.setMinimumWidth(620)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(24, 22, 24, 20)
+        lay.setSpacing(10)
+        t = QLabel("Use my own images")
+        t.setObjectName("cardTitle")
+        lay.addWidget(t)
+        lay.addWidget(label("For test builds that are not on GitHub. Choose the folder they are in, or "
+                            "each file. If a SHA256SUMS file is next to them, Launchpad checks it.",
+                            "muted"))
+        lay.addWidget(label("⚠  Only install images from someone you trust. Launchpad checks the file "
+                            "types, not what is inside.", "warnBox"))
+        top = QHBoxLayout()
+        top.addWidget(button("Choose folder…", "secondary", self.pick_folder))
+        top.addStretch()
+        lay.addLayout(top)
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(8)
+        self.fields = {}
+        for i, (role, text, hint) in enumerate(self.ROLES):
+            grid.addWidget(label(text, "key", wrap=False), i, 0)
+            e = QLineEdit()
+            e.setPlaceholderText(hint)
+            e.textChanged.connect(self.update_ok)
+            grid.addWidget(e, i, 1)
+            grid.addWidget(button("Browse…", "ghost", lambda _=False, r=role: self.pick_file(r)), i, 2)
+            self.fields[role] = e
+        grid.addWidget(label("Name", "key", wrap=False), 3, 0)
+        self.name = QLineEdit()
+        self.name.setPlaceholderText("shown in the version list, e.g. beta2-test1")
+        self.name.textChanged.connect(self.update_ok)
+        grid.addWidget(self.name, 3, 1)
+        grid.setColumnStretch(1, 1)
+        lay.addLayout(grid)
+        self.problem = label("", "danger")
+        self.problem.setVisible(False)
+        lay.addWidget(self.problem)
+        bb = QDialogButtonBox(QDialogButtonBox.Cancel)
+        self.ok = bb.addButton("Check and add", QDialogButtonBox.AcceptRole)
+        self.ok.setProperty("kind", "primary")
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+        self.folder = os.path.expanduser("~")
+        self.update_ok()
+
+    def pick_folder(self):
+        d = QFileDialog.getExistingDirectory(self, "Folder with the images", self.folder)
+        if not d:
+            return
+        self.folder = d
+        for role, path in core.guess_images(d).items():
+            self.fields[role].setText(path)
+        if not self.name.text():
+            self.name.setText(os.path.basename(os.path.normpath(d)))
+
+    def pick_file(self, role):
+        flt = "Images (*.img *.img.zst *.zst);;All files (*)" if role == "rootfs" else \
+            "Images (*.img);;All files (*)"
+        path, _ = QFileDialog.getOpenFileName(self, "Choose the " + dict(
+            (r, t) for r, t, _h in self.ROLES)[role].lower(), self.folder, flt)
+        if path:
+            self.folder = os.path.dirname(path)
+            self.fields[role].setText(path)
+            if not self.name.text():
+                self.name.setText(os.path.basename(self.folder))
+
+    def files(self):
+        return {r: e.text().strip() for r, e in self.fields.items()}
+
+    def tag(self):
+        return core.custom_tag(self.name.text())
+
+    def update_ok(self):
+        missing = [t for r, t, _h in self.ROLES if not os.path.isfile(self.files()[r])]
+        self.ok.setEnabled(not missing and bool(self.name.text().strip()))
+
+
 class InstallPage(QWidget):
     def __init__(self, app, win):
         super().__init__()
@@ -1244,8 +1333,10 @@ class InstallPage(QWidget):
         self.check_btn = button("Check for updates", "secondary", self.fetch)
         self.dl_btn = button("Download", "primary", self.download)
         self.del_btn = button("Delete download", "ghost", self.delete_download)
+        self.own_btn = button("Use my own images…", "ghost", self.add_custom)
         r.addWidget(self.check_btn)
         r.addWidget(self.dl_btn)
+        r.addWidget(self.own_btn)
         r.addStretch()
         r.addWidget(self.del_btn)
         rl.addLayout(r)
@@ -1294,9 +1385,13 @@ class InstallPage(QWidget):
         rel = self.app.release
         if not rel:
             return
-        if QMessageBox.question(self, "Delete download",
-                                f"Delete the downloaded files of {rel['tag']}? You can download "
-                                "them again later.") != QMessageBox.Yes:
+        if rel.get("custom"):
+            ask = (f"Remove {rel['name']} from the list? Your own image files are not deleted; "
+                   "only Launchpad's unpacked copy, if it made one.")
+        else:
+            ask = f"Delete the downloaded files of {rel['tag']}? You can download them again later."
+        if QMessageBox.question(self, "Remove" if rel.get("custom") else "Delete download",
+                                ask) != QMessageBox.Yes:
             return
         try:
             core.delete_download(self.app.paths, rel["tag"])
@@ -1306,6 +1401,81 @@ class InstallPage(QWidget):
 
     def local(self):
         return self.app.local_release()
+
+    def add_custom(self):
+        dlg = CustomImagesDialog(self)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        app, files, tag, name = self.app, dlg.files(), dlg.tag(), dlg.name.text().strip()
+        if core.local_release(app.paths, tag):
+            if QMessageBox.question(self, "Use my own images",
+                                    f"\"{name}\" is already in the list. Replace it?") != QMessageBox.Yes:
+                return
+            core.delete_download(app.paths, tag)
+        d = core.release_dir(app.paths, tag)
+
+        def check(report, cancelled):
+            want = {"boot": ("boot",), "dtbo": ("dtbo",), "rootfs": ("ext4", "zstd")}
+            for role, path in files.items():
+                if "," in path:
+                    raise RuntimeError(f"{path} has a comma in its path, which mtk cannot handle. "
+                                       "Rename the file or folder.")
+                kind = core.image_kind(path)
+                if kind not in want[role]:
+                    raise RuntimeError(
+                        f"{os.path.basename(path)} is {core.IMAGE_KINDS.get(kind, 'not a known image type')}"
+                        f", not {' or '.join(core.IMAGE_KINDS[k] for k in want[role])}. "
+                        "Check that the files are in the right fields.")
+            for folder in sorted({os.path.dirname(p) for p in files.values()}):
+                sums_path = os.path.join(folder, "SHA256SUMS")
+                if not os.path.isfile(sums_path):
+                    report(f"No SHA256SUMS in {folder}: skipping the checksum check")
+                    continue
+                sums = core.parse_sums(sums_path)
+                for path in files.values():
+                    name_ = os.path.basename(path)
+                    if os.path.dirname(path) != folder or name_ not in sums:
+                        continue
+                    report(f"Checking {name_}")
+                    if core.sha256_file(path, lambda dn, t: report("", dn, t), cancelled=cancelled) \
+                            != sums[name_]:
+                        raise RuntimeError(f"{name_} does not match SHA256SUMS in {folder}.")
+
+        def unpack(report, cancelled):
+            rootfs = files["rootfs"]
+            if core.image_kind(rootfs) == "zstd":
+                if not core.zstd_available():
+                    raise RuntimeError("zstd is needed to unpack the image. See the Setup page.")
+                out = os.path.join(d, os.path.basename(rootfs)[:-4] if rootfs.endswith(".zst")
+                                   else "rootfs.img")
+                size = core.zstd_content_size(rootfs) or 4 * os.path.getsize(rootfs)
+                if core.free_space(d) < size:
+                    raise RuntimeError(f"Not enough free space: about {core.human_size(size)} needed "
+                                       f"in {d}.")
+                report(f"Unpacking {os.path.basename(rootfs)}")
+                core.decompress_zstd(rootfs, out, lambda dn, t: report("", dn, t), cancelled)
+                if core.image_kind(out) != "ext4":
+                    os.remove(out)
+                    raise RuntimeError(f"{os.path.basename(rootfs)} does not hold an ext4 file system "
+                                       "image.")
+                rootfs = out
+            with open(os.path.join(d, "ready.json"), "w", encoding="utf-8") as f:
+                json.dump({"tag": tag, "label": name, "custom": True,
+                           "published": time.strftime("%Y-%m-%d"),
+                           "boot": files["boot"], "dtbo": files["dtbo"], "rootfs": rootfs,
+                           "source": files}, f, indent=2)
+
+        def finished(ok, _m):
+            if ok:
+                app.select_release(tag)
+            else:
+                ready = os.path.join(d, "ready.json")
+                if not os.path.exists(ready):
+                    shutil.rmtree(d, ignore_errors=True)
+            app.changed.emit()
+        self.win.runner.start("Add " + name, [PyStep("Checking the files", check, cancellable=True),
+                                              PyStep("Unpacking", unpack, cancellable=True)],
+                              on_finish=finished)
 
     def download(self):
         app, rel = self.app, self.app.release
@@ -1393,8 +1563,10 @@ class InstallPage(QWidget):
 
     def install(self):
         loc = self.local()
+        rel = self.app.release
+        shown = rel["name"] if rel.get("custom") else rel["tag"]
         box = QMessageBox(QMessageBox.Warning, "Install",
-                          f"Write {self.app.release['tag']} to the Cosmo?\n\nThis erases the data "
+                          f"Write {shown} to the Cosmo?\n\nThis erases the data "
                           "partition: apps, photos, messages, files. Writing takes several minutes.",
                           QMessageBox.Cancel, self)
         go = box.addButton("Erase and install", QMessageBox.AcceptRole)
@@ -1402,8 +1574,21 @@ class InstallPage(QWidget):
         if box.clickedButton() is not go:
             return
         files = [loc["boot"], loc["dtbo"], loc["rootfs"]]
+        for part, path in zip(("boot", "dtbo", "userdata"), files):
+            room = self.app.partitions.get(part, {}).get("size")
+            try:
+                size = os.path.getsize(path)
+            except OSError as e:
+                QMessageBox.warning(self, "Install", str(e))
+                return
+            if room and size > room:
+                QMessageBox.warning(self, "Install",
+                                    f"{os.path.basename(path)} ({core.human_size(size)}) is larger "
+                                    f"than the {part} partition ({core.human_size(room)}). Nothing "
+                                    "was written.")
+                return
 
-        tag = self.app.release["tag"]
+        tag = shown
 
         def finished(ok, _m):
             if ok:
@@ -1427,16 +1612,18 @@ class InstallPage(QWidget):
         self._filling = True
         self.version_box.clear()
         for r in app.all_releases():
-            bits = [r["tag"]]
+            bits = [r["name"] if r.get("custom") else r["tag"]]
+            if r.get("custom"):
+                bits.append("own images")
             if r["latest"]:
                 bits.append("latest")
             if r["prerelease"]:
                 bits.append("pre-release")
             if r["published"]:
                 bits.append(r["published"][:10])
-            if r["tag"] in downloaded:
+            if r["tag"] in downloaded and not r.get("custom"):
                 bits.append("downloaded")
-            if not r["online"]:
+            if not r["online"] and not r.get("custom"):
                 bits.append("not on GitHub")
             self.version_box.addItem("  ·  ".join(bits), r["tag"])
             if rel and r["tag"] == rel["tag"]:
@@ -1446,7 +1633,8 @@ class InstallPage(QWidget):
         self._filling = False
         self.version_box.setEnabled(not busy and self.version_box.count() > 0 and rel is not None)
         self.local_pill.setVisible(rel is not None)
-        self.local_pill.setText("Downloaded" if loc else "Not downloaded")
+        custom = bool(rel and rel.get("custom"))
+        self.local_pill.setText("Own images" if custom else "Downloaded" if loc else "Not downloaded")
         self.local_pill.setProperty("kind", "ok" if loc else "neutral")
         self.local_pill.style().unpolish(self.local_pill)
         self.local_pill.style().polish(self.local_pill)
@@ -1455,7 +1643,7 @@ class InstallPage(QWidget):
         if rel:
             bits = []
             if rel["published"]:
-                bits.append("Published " + rel["published"][:10])
+                bits.append(("Added " if custom else "Published ") + rel["published"][:10])
             if rel["assets"]:
                 bits.append("download " + core.human_size(sum(x["size"] for x in rel["assets"].values())))
             if bits:
@@ -1464,7 +1652,15 @@ class InstallPage(QWidget):
                 lk = QLabel(f'<a href="{rel["url"]}">Release notes ↗</a>')
                 lk.setOpenExternalLinks(True)
                 self.rel_body.addWidget(lk)
-            if latest and rel["tag"] != latest["tag"]:
+            if custom:
+                src = (loc or {}).get("source", {})
+                for role, text in (("boot", "Boot"), ("dtbo", "dtbo"), ("rootfs", "Debian")):
+                    if src.get(role):
+                        self.rel_body.addWidget(label(f"{text}: {src[role]}", "muted", selectable=True))
+                self.rel_body.addWidget(label(
+                    "⚠  Your own images, not a release from GitHub. Launchpad checked the file types "
+                    "and any SHA256SUMS next to them.", "warnBox"))
+            elif latest and rel["tag"] != latest["tag"]:
                 self.rel_body.addWidget(label(
                     f"⚠  {rel['tag']} is an older release. The latest is {latest['tag']}; newer "
                     "releases fix bugs, so read the release notes before choosing an older one.",
@@ -1487,8 +1683,11 @@ class InstallPage(QWidget):
         self.dl_btn.style().unpolish(self.dl_btn)
         self.dl_btn.style().polish(self.dl_btn)
         self.dl_btn.setEnabled(not busy and can_dl)
+        self.dl_btn.setVisible(not custom)
+        self.del_btn.setText("Remove from list" if custom else "Delete download")
         self.del_btn.setVisible(bool(loc))
         self.del_btn.setEnabled(not busy)
+        self.own_btn.setEnabled(not busy)
 
         clear_layout(self.step_rows)
         dev = app.device

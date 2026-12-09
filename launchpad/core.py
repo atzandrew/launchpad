@@ -14,6 +14,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import urllib.request
 
 APP_NAME = "Launchpad"
@@ -639,10 +640,61 @@ def downloaded_tags(paths):
 
 
 def offline_release(paths, tag):
-    """A release entry built from a local download only (GitHub not reachable)."""
+    """A release entry built from a local download only (GitHub not reachable), or custom images."""
     ready = local_release(paths, tag)
-    return {"tag": tag, "name": tag, "published": ready.get("published", ""), "url": "",
-            "assets": {}, "missing": [], "prerelease": False, "latest": False, "online": False}
+    custom = bool(ready.get("custom"))
+    return {"tag": tag, "name": ready.get("label") or tag, "published": ready.get("published", ""),
+            "url": "", "assets": {}, "missing": [], "prerelease": False, "latest": False,
+            "online": False, "custom": custom}
+
+
+# ---------------------------------------------------------------- custom images
+
+CUSTOM_PREFIX = "custom-"
+IMAGE_KINDS = {"boot": "an Android boot image", "dtbo": "a dtbo table image",
+               "ext4": "an ext4 file system image", "zstd": "a zstd-compressed file"}
+
+
+def image_kind(path):
+    """What a file is, from its first bytes: boot, dtbo, ext4, zstd or None."""
+    with open(path, "rb") as f:
+        h = f.read(2048)
+    if h[:8] == b"ANDROID!":
+        return "boot"
+    if h[:4] == b"\xd7\xb7\xab\x1e":
+        return "dtbo"
+    if h[:4] == b"\x28\xb5\x2f\xfd":
+        return "zstd"
+    if len(h) >= 1082 and h[1080:1082] == b"\x53\xef":
+        return "ext4"
+    return None
+
+
+def custom_tag(name):
+    """A folder-safe tag for a set of custom images."""
+    slug = re.sub(r"[^0-9A-Za-z._-]+", "-", name.strip()).strip("-.")[:40]
+    return CUSTOM_PREFIX + (slug or time.strftime("%Y%m%d-%H%M"))
+
+
+def guess_images(folder):
+    """Pick boot, dtbo and rootfs files from a folder by name, for the file fields."""
+    out = {}
+    try:
+        names = sorted(os.listdir(folder))
+    except OSError:
+        return out
+    for n in names:
+        low, path = n.lower(), os.path.join(folder, n)
+        if not os.path.isfile(path):
+            continue
+        if low.endswith(".img") and "boot" in low and "boot" not in out:
+            out["boot"] = path
+        elif low.endswith(".img") and "dtbo" in low and "dtbo" not in out:
+            out["dtbo"] = path
+        elif (low.endswith(".img.zst") or (low.endswith(".img") and
+              any(k in low for k in ("debian", "rootfs", "userdata")))) and "rootfs" not in out:
+            out["rootfs"] = path
+    return out
 
 
 def delete_download(paths, tag):

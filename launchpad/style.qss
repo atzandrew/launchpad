@@ -196,3 +196,10 @@ QComboBox QAbstractItemView {
 #pill[kind="ready"]    { background: #ececfd; color: #4040c8; }
 #stepNum[kind="ready"] { background: #5b5bf0; color: #ffffff; }
 #navBadge[kind="installed"] { background: #22a861; color: #ffffff; padding: 0px 9px; }
+QLineEdit {
+    border: 1px solid #d9dcea;
+    border-radius: 10px;
+    padding: 7px 12px;
+    background: #ffffff;
+}
+QLineEdit:focus { border-color: #5b5bf0; }

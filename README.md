@@ -25,6 +25,8 @@ install guides when it is missing.
   partitions, with a warning when the backup comes from another unit.
 - **Install:** downloads the latest release from GitHub, verifies it,
   checks the screen type, and writes boot, dtbo and the Debian image.
+  Older releases, and test images that are not on GitHub ("Use my own
+  images"), can be installed too.
 
 ## Running from source
 

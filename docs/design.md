@@ -144,6 +144,22 @@ and `wl`, which use the directory given on the command line. Launchpad:
 - GitHub caps one release asset at 2 GB; the root image is close
   (1.84 GB in beta1.2). Splitting it is a release-side change.
 
+## Own images (test builds)
+
+- "Use my own images" on the Install page takes a boot image, a dtbo
+  image and a Debian image (`.img` or `.img.zst`) from local files, for
+  test builds that are not published on GitHub. "Choose folder" fills
+  the fields from file names (`boot`, `dtbo`, `debian`/`rootfs`).
+- Checks before adding: each file's type from its first bytes (Android
+  boot magic, dtbo table magic, ext4 superblock, zstd frame), and
+  `SHA256SUMS` when one sits next to the files. Paths with a comma are
+  refused, because `mtk w` splits its file list on commas.
+- Files are used where they are; only a `.zst` image is unpacked into
+  `downloads/custom-<name>/`. "Remove from list" deletes that folder,
+  never the user's files.
+- At install time, every file is checked against the partition sizes
+  from the connected unit's GPT (for releases too).
+
 ## Full install
 
 Steps, each with a confirm:
