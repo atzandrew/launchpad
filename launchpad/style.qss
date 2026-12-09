@@ -193,3 +193,6 @@ QComboBox QAbstractItemView {
     padding: 4px;
     outline: none;
 }
+#pill[kind="ready"]    { background: #ececfd; color: #4040c8; }
+#stepNum[kind="ready"] { background: #5b5bf0; color: #ffffff; }
+#navBadge[kind="installed"] { background: #22a861; color: #ffffff; padding: 0px 9px; }

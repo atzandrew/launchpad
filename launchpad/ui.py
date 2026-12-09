@@ -9,7 +9,7 @@ import sys
 import time
 
 from PySide6.QtCore import (
-    QObject, QProcess, QProcessEnvironment, QRectF, QSize, Qt, QThread, QTimer, QUrl, Signal,
+    QEvent, QObject, QProcess, QProcessEnvironment, QRectF, QSize, Qt, QThread, QTimer, QUrl, Signal,
 )
 from PySide6.QtGui import (
     QColor, QDesktopServices, QFont, QFontDatabase, QFontMetrics, QGuiApplication, QIcon, QPainter,
@@ -340,6 +340,7 @@ class AppState(QObject):
         self.partitions = {}
         self.gpt_text = ""
         self.screen = None      # ("nt36672"|..., details)
+        self.installed_tag = None  # release written in this session
         self.releases = []      # all releases from GitHub, newest first
         self.release_error = ""
         self.release_checked = None  # time of the last successful check
@@ -359,6 +360,7 @@ class AppState(QObject):
     def session_lost(self):
         self.device = None
         self.screen = None
+        self.installed_tag = None
         self.changed.emit()
 
     def backups(self):
@@ -428,7 +430,10 @@ class AppState(QObject):
         if b:
             age = core.backup_age_days(b)
             backups = ("ok", "✓") if age is not None and age <= core.BACKUP_FRESH_DAYS else ("warn", "!")
-        install = ("ready", "Ready!") if self.install_ready() else None
+        if self.installed_tag and dev:
+            install = ("installed", "Installed")
+        else:
+            install = ("ready", "Ready!") if self.install_ready() else None
         return [setup, device, backups, install]
 
 
@@ -496,9 +501,47 @@ def clear_layout(lay):
             sub.deleteLater()
 
 
+class FitScrollArea(QScrollArea):
+    """Scroll area that gives its page the height wrapped text really needs.
+
+    QScrollArea sizes its widget from sizeHint, which guesses wrapped labels
+    at one line; the last card on a page then gets squeezed. This sets the
+    page's minimum height from heightForWidth at the current width.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self._pending = False
+
+    def setWidget(self, w):
+        super().setWidget(w)
+        w.installEventFilter(self)
+
+    def eventFilter(self, obj, ev):
+        if obj is self.widget() and ev.type() == QEvent.LayoutRequest and not self._pending:
+            self._pending = True
+            QTimer.singleShot(0, self.fit)
+        return False
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        self.fit()
+
+    def fit(self):
+        self._pending = False
+        w = self.widget()
+        if w is None or w.layout() is None:
+            return
+        lay = w.layout()
+        width = self.viewport().width()
+        h = lay.totalHeightForWidth(width) if lay.hasHeightForWidth() else lay.totalSizeHint().height()
+        if w.minimumHeight() != h:
+            w.setMinimumHeight(h)
+
+
 def page(title, subtitle):
     outer = QWidget()
-    scroll = QScrollArea()
+    scroll = FitScrollArea()
     scroll.setWidgetResizable(True)
     scroll.setFrameShape(QFrame.NoFrame)
     inner = QWidget()
@@ -1360,8 +1403,13 @@ class InstallPage(QWidget):
             return
         files = [loc["boot"], loc["dtbo"], loc["rootfs"]]
 
+        tag = self.app.release["tag"]
+
         def finished(ok, _m):
-            if not ok:
+            if ok:
+                self.app.installed_tag = tag
+                self.app.changed.emit()
+            else:
                 QMessageBox.warning(self, "Install", "The install stopped part way. Press Install "
                                                      "again to retry: it writes the same files.")
         self.win.runner.start("Install", [MtkStep("Writing boot, dtbo and userdata",
@@ -1505,12 +1553,18 @@ class InstallPage(QWidget):
             why.append("pass the screen check")
         if not backup:
             why.append("make a backup")
-        row(4, "Install", "Ready" if ready else "Waiting", "ok" if ready else "neutral",
-            "Writes boot, dtbo and the Debian image." + (" First: " + ", ".join(why) + "." if why else ""),
-            self._b("Install…", self.install, ready, "primary"))
-
-        row(5, "Finish", "Last", "neutral", "Restarts the Cosmo. First start takes a little longer.",
-            self._b("Finish", self.win.device_page.finish, app.ready and not busy and bool(dev)))
+        if app.installed_tag and dev:
+            row(4, "Install", "Installed", "ok", f"{app.installed_tag} was written to this Cosmo.")
+            # Finish only appears once the install has succeeded.
+            row(5, "Finish", "Next", "ready", "Restarts the Cosmo into Debian. The first start takes "
+                "a little longer, then setup opens by itself.",
+                self._b("Finish and restart", self.win.device_page.finish, app.ready and not busy,
+                        "primary"))
+        else:
+            row(4, "Install", "Ready" if ready else "Waiting", "ok" if ready else "neutral",
+                "Writes boot, dtbo and the Debian image."
+                + (" First: " + ", ".join(why) + "." if why else ""),
+                self._b("Install…", self.install, ready, "primary"))
 
     def _b(self, text, slot, enabled, kind="secondary"):
         b = button(text, kind, slot)
