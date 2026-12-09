@@ -430,12 +430,14 @@ def screen_check(expdb_path):
 
 # ---------------------------------------------------------------- hashing and blank checks
 
-def sha256_file(path, progress=None, chunk=8 << 20):
+def sha256_file(path, progress=None, chunk=8 << 20, cancelled=None):
     h = hashlib.sha256()
     total = os.path.getsize(path)
     done = 0
     with open(path, "rb") as f:
         while True:
+            if cancelled and cancelled():
+                raise InterruptedError("cancelled")
             b = f.read(chunk)
             if not b:
                 break
@@ -478,7 +480,7 @@ def new_backup_dir(paths, ident):
     return d
 
 
-def finish_backup(backup_dir, ident, gpt_text, mtk_ver, userdata, progress=None):
+def finish_backup(backup_dir, ident, gpt_text, mtk_ver, userdata, progress=None, cancelled=None):
     """Hash the files, run the checks, write backup.json. Returns (ok, problems)."""
     parts = {}
     files = sorted(f for f in os.listdir(backup_dir) if f.endswith(".bin"))
@@ -486,7 +488,7 @@ def finish_backup(backup_dir, ident, gpt_text, mtk_ver, userdata, progress=None)
         path = os.path.join(backup_dir, fn)
         if progress:
             progress(f"Checking {fn} ({i + 1}/{len(files)})")
-        parts[fn[:-4]] = {"file": fn, "size": os.path.getsize(path), "sha256": sha256_file(path)}
+        parts[fn[:-4]] = {"file": fn, "size": os.path.getsize(path), "sha256": sha256_file(path, cancelled=cancelled)}
     problems = [f"{p}.bin is missing" for p in REQUIRED_BACKUP if p not in parts]
     for p in NONBLANK_BACKUP:
         if p in parts and is_blank(os.path.join(backup_dir, parts[p]["file"])):
@@ -520,6 +522,20 @@ def backup_age_days(manifest):
     except (KeyError, ValueError):
         return None
     return (datetime.datetime.now() - created).total_seconds() / 86400
+
+
+def remove_incomplete_backup(paths, backup_dir):
+    """Delete a backup folder that never got its backup.json.
+
+    Complete backups (with backup.json, even ones with problems) are kept.
+    """
+    backup_dir = os.path.abspath(backup_dir)
+    if os.path.dirname(backup_dir) != os.path.abspath(paths.backups):
+        raise ValueError(f"not a backup folder: {backup_dir}")
+    if os.path.isdir(backup_dir) and not os.path.exists(os.path.join(backup_dir, "backup.json")):
+        shutil.rmtree(backup_dir)
+        return True
+    return False
 
 
 def list_backups(paths):

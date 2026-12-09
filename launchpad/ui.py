@@ -133,6 +133,26 @@ class Runner(QObject):
         if self.worker:
             self.worker.cancel_flag = True
 
+    def abort(self, reason):
+        """Stop the running job now, whatever the step (used when the app closes).
+
+        Runs the job's clean-up (on_finish) before returning.
+        """
+        if not self.step:
+            return
+        self._failed = reason
+        self.steps = []
+        if self.proc:
+            self.proc.kill()
+            self.proc.waitForFinished(5000)   # emits finished -> _mtk_done -> _end
+        if self.worker:
+            w = self.worker
+            w.cancel_flag = True
+            w.wait(15000)
+            self._py_done()                   # its queued signal will not arrive in time
+        if self.step:
+            self._end(False, reason)
+
     # -------------------------------------------------- internals
 
     def _next(self):
@@ -729,7 +749,7 @@ class BackupsPage(QWidget):
 
         def check(report, cancelled):
             ok, problems = core.finish_backup(bdir, ident, app.gpt_text, app.mtk_ver, userdata,
-                                              progress=lambda t: report(t))
+                                              progress=lambda t: report(t), cancelled=cancelled)
             if not ok:
                 raise RuntimeError("Backup finished with problems: " + "; ".join(problems))
 
@@ -737,7 +757,16 @@ class BackupsPage(QWidget):
         self.win.runner.start("Backup", [
             MtkStep("Reading partitions", args, before=before, after=after),
             PyStep("Checking the backup", check, cancellable=False),
-        ], on_finish=lambda ok, m: app.changed.emit())
+        ], on_finish=lambda ok, m: self.backup_finished(ok, bdir))
+
+    def backup_finished(self, ok, bdir):
+        if not ok:
+            try:
+                if core.remove_incomplete_backup(self.app.paths, bdir):
+                    self.win.activity.add_line("Removed the incomplete backup folder.", False)
+            except OSError as e:
+                self.win.activity.add_line(f"Could not remove the incomplete backup {bdir}: {e}", False)
+        self.app.changed.emit()
 
     def restore(self):
         b = self.selected()
@@ -1294,9 +1323,7 @@ class MainWindow(QMainWindow):
                                    QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
                 ev.ignore()
                 return
-        if self.runner.proc:
-            self.runner.proc.kill()
-            self.runner.proc.waitForFinished(3000)
+        self.runner.abort("Stopped because Launchpad was closed.")
         ev.accept()
 
 
