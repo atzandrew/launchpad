@@ -415,10 +415,18 @@ class AppState(QObject):
     def install_ready(self):
         """Everything Launchpad can check before writing is done."""
         dev = self.device
-        return (self.ready and bool(dev) and dev["is_cosmo"]
-                and self.screen is not None and self.screen[0] == "nt36672"
+        loc = self.local_release()
+        if not (self.ready and bool(dev) and dev["is_cosmo"]
+                and self.screen is not None
                 and self.backup_of_this_unit() is not None
-                and self.local_release() is not None)
+                and loc is not None):
+            return False
+        manifest = loc.get("manifest")
+        if manifest:
+            ok_d, _ = core.manifest_check_device(manifest, dev)
+            ok_s, _ = core.manifest_check_screen(manifest, self.screen)
+            return ok_d and ok_s
+        return self.screen[0] == "nt36672"
 
     def nav_badges(self):
         """Badge per sidebar item: (kind, text) or None."""
@@ -655,7 +663,7 @@ class DevicePage(QWidget):
 
         row = QHBoxLayout()
         self.connect_btn = button("Connect", "primary", self.connect)
-        self.finish_btn = button("Finish and restart device", "secondary", self.finish)
+        self.finish_btn = button("Disconnect and boot device", "danger", self.finish)
         self.forget_btn = button("Forget session", "ghost", self.forget)
         for b in (self.connect_btn, self.finish_btn):
             row.addWidget(b)
@@ -1334,9 +1342,11 @@ class InstallPage(QWidget):
         self.dl_btn = button("Download", "primary", self.download)
         self.del_btn = button("Delete download", "ghost", self.delete_download)
         self.own_btn = button("Use my own images…", "ghost", self.add_custom)
+        self.manifest_btn = button("Add from manifest…", "ghost", self.add_from_manifest)
         r.addWidget(self.check_btn)
         r.addWidget(self.dl_btn)
         r.addWidget(self.own_btn)
+        r.addWidget(self.manifest_btn)
         r.addStretch()
         r.addWidget(self.del_btn)
         rl.addLayout(r)
@@ -1477,6 +1487,97 @@ class InstallPage(QWidget):
                                               PyStep("Unpacking", unpack, cancellable=True)],
                               on_finish=finished)
 
+    def add_from_manifest(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Choose manifest.json", os.path.expanduser("~"),
+            "Manifest (manifest.json);;JSON files (*.json);;All files (*)")
+        if not path:
+            return
+        try:
+            manifest = core.parse_manifest(path)
+        except (ValueError, json.JSONDecodeError, OSError) as e:
+            QMessageBox.warning(self, "Manifest", str(e))
+            return
+        base_dir = os.path.dirname(os.path.abspath(path))
+        problems = core.resolve_manifest_local(manifest, base_dir)
+        if problems:
+            QMessageBox.warning(self, "Manifest", "Some files could not be found:\n\n" +
+                                "\n".join(f"  {p}: {m}" for p, m in problems))
+            return
+        name = manifest.get("name", os.path.basename(base_dir))
+        tag = core.custom_tag(name)
+        app = self.app
+        if core.local_release(app.paths, tag):
+            if QMessageBox.question(self, "Add from manifest",
+                                    f"\"{name}\" is already in the list. Replace it?") != QMessageBox.Yes:
+                return
+            core.delete_download(app.paths, tag)
+        d = core.release_dir(app.paths, tag)
+        file_map = core.manifest_file_map(manifest)
+        manifest_path = os.path.abspath(path)
+
+        def verify(report, cancelled):
+            for entry in manifest["files"]:
+                part = entry["partition"]
+                fpath = entry["path"]
+                h = entry.get("sha256")
+                if not h:
+                    report(f"{part}: no checksum in manifest, skipping verify")
+                    continue
+                report(f"Checking {part} ({os.path.basename(fpath)})")
+                got = core.sha256_file(fpath, lambda dn, t: report("", dn, t), cancelled=cancelled)
+                if got != h:
+                    raise RuntimeError(
+                        f"{os.path.basename(fpath)} does not match the manifest checksum.\n"
+                        f"Expected: {h}\nGot: {got}")
+
+        def unpack(report, cancelled):
+            userdata = file_map.get("userdata")
+            boot = file_map.get("boot")
+            dtbo = file_map.get("dtbo")
+            if not all([boot, dtbo, userdata]):
+                raise RuntimeError("The manifest must include boot, dtbo and userdata.")
+            rootfs_path = userdata["path"]
+            if userdata.get("unpack") == "zstd" or core.image_kind(rootfs_path) == "zstd":
+                if not core.zstd_available():
+                    raise RuntimeError("zstd is needed to unpack the image. See the Setup page.")
+                out_name = os.path.basename(rootfs_path)
+                if out_name.endswith(".zst"):
+                    out_name = out_name[:-4]
+                elif not out_name.endswith(".img"):
+                    out_name += ".img"
+                out = os.path.join(d, out_name)
+                size = core.zstd_content_size(rootfs_path) or 4 * os.path.getsize(rootfs_path)
+                if core.free_space(d) < size:
+                    raise RuntimeError(f"Not enough free space: about {core.human_size(size)} needed.")
+                report(f"Unpacking {os.path.basename(rootfs_path)}")
+                core.decompress_zstd(rootfs_path, out,
+                                     lambda dn, t: report("", dn, t), cancelled)
+                if core.image_kind(out) != "ext4":
+                    os.remove(out)
+                    raise RuntimeError("Decompressed image is not an ext4 file system.")
+                rootfs_path = out
+            with open(os.path.join(d, "ready.json"), "w", encoding="utf-8") as f:
+                json.dump({"tag": tag, "label": name, "custom": True,
+                           "manifest": manifest,
+                           "published": time.strftime("%Y-%m-%d"),
+                           "boot": boot["path"], "dtbo": dtbo["path"],
+                           "rootfs": rootfs_path,
+                           "source": {"manifest": manifest_path}}, f, indent=2)
+
+        def finished(ok, _m):
+            if ok:
+                app.select_release(tag)
+            else:
+                ready = os.path.join(d, "ready.json")
+                if not os.path.exists(ready):
+                    shutil.rmtree(d, ignore_errors=True)
+            app.changed.emit()
+        self.win.runner.start("Add " + name, [
+            PyStep("Verifying checksums", verify, cancellable=True),
+            PyStep("Preparing images", unpack, cancellable=True),
+        ], on_finish=finished)
+
     def download(self):
         app, rel = self.app, self.app.release
         if self.local():
@@ -1487,6 +1588,7 @@ class InstallPage(QWidget):
             core.delete_download(app.paths, rel["tag"])
         d = core.release_dir(app.paths, rel["tag"])
         a = rel["assets"]
+        has_manifest = "manifest" in a
         need = sum(x["size"] for x in a.values())
         zst = os.path.join(d, a["rootfs"]["name"])
         img = zst[:-4]
@@ -1495,7 +1597,10 @@ class InstallPage(QWidget):
             est = need + 4 * a["rootfs"]["size"]
             if core.free_space(d) < est:
                 raise RuntimeError(f"Not enough free space: about {core.human_size(est)} needed in {d}.")
-            for role in ("sums", "boot", "dtbo", "rootfs"):
+            roles = (["manifest"] if has_manifest else []) + ["sums", "boot", "dtbo", "rootfs"]
+            for role in roles:
+                if role not in a:
+                    continue
                 x = a[role]
                 path = os.path.join(d, x["name"])
                 if os.path.exists(path) and os.path.getsize(path) == x["size"]:
@@ -1506,18 +1611,45 @@ class InstallPage(QWidget):
                 core.download(x["url"], path, lambda dn, t: report("", dn, t), cancelled)
 
         def verify(report, cancelled):
-            sums = core.parse_sums(os.path.join(d, a["sums"]["name"]))
-            for role in ("boot", "dtbo", "rootfs"):
-                name = a[role]["name"]
-                if role == "rootfs" and not os.path.exists(zst) and os.path.exists(img):
-                    continue
-                if name not in sums:
-                    raise RuntimeError(f"{name} is not listed in SHA256SUMS.")
-                report(f"Checking {name}")
-                if core.sha256_file(os.path.join(d, name), lambda dn, t: report("", dn, t)) != sums[name]:
-                    os.remove(os.path.join(d, name))
-                    raise RuntimeError(f"{name} does not match SHA256SUMS. It was deleted; "
-                                       "download again.")
+            manifest_data = None
+            mf_path = os.path.join(d, "manifest.json")
+            if has_manifest and os.path.exists(mf_path):
+                try:
+                    manifest_data = core.parse_manifest(mf_path)
+                except (ValueError, OSError):
+                    pass
+            if manifest_data and "sums" not in a:
+                for role in ("boot", "dtbo", "rootfs"):
+                    name = a[role]["name"]
+                    if role == "rootfs" and not os.path.exists(zst) and os.path.exists(img):
+                        continue
+                    entry = None
+                    for e in manifest_data["files"]:
+                        if e["url"] == name or os.path.basename(e.get("url", "")) == name:
+                            entry = e
+                            break
+                    sha = entry.get("sha256") if entry else None
+                    if not sha:
+                        continue
+                    report(f"Checking {name}")
+                    got = core.sha256_file(os.path.join(d, name), lambda dn, t: report("", dn, t))
+                    if got != sha:
+                        os.remove(os.path.join(d, name))
+                        raise RuntimeError(f"{name} does not match the manifest checksum. "
+                                           "It was deleted; download again.")
+            else:
+                sums = core.parse_sums(os.path.join(d, a["sums"]["name"]))
+                for role in ("boot", "dtbo", "rootfs"):
+                    name = a[role]["name"]
+                    if role == "rootfs" and not os.path.exists(zst) and os.path.exists(img):
+                        continue
+                    if name not in sums:
+                        raise RuntimeError(f"{name} is not listed in SHA256SUMS.")
+                    report(f"Checking {name}")
+                    if core.sha256_file(os.path.join(d, name), lambda dn, t: report("", dn, t)) != sums[name]:
+                        os.remove(os.path.join(d, name))
+                        raise RuntimeError(f"{name} does not match SHA256SUMS. It was deleted; "
+                                           "download again.")
 
         def unpack(report, cancelled):
             if not os.path.exists(img):
@@ -1526,10 +1658,18 @@ class InstallPage(QWidget):
                 report(f"Unpacking {a['rootfs']['name']}")
                 core.decompress_zstd(zst, img, lambda dn, t: report("", dn, t), cancelled)
                 os.remove(zst)
+            manifest_data = None
+            mf_path = os.path.join(d, "manifest.json")
+            if os.path.exists(mf_path):
+                try:
+                    manifest_data = core.parse_manifest(mf_path)
+                except (ValueError, OSError):
+                    pass
             with open(os.path.join(d, "ready.json"), "w", encoding="utf-8") as f:
                 json.dump({"tag": rel["tag"], "published": rel["published"],
                            "boot": os.path.join(d, a["boot"]["name"]),
-                           "dtbo": os.path.join(d, a["dtbo"]["name"]), "rootfs": img}, f, indent=2)
+                           "dtbo": os.path.join(d, a["dtbo"]["name"]), "rootfs": img,
+                           "manifest": manifest_data}, f, indent=2)
 
         self.win.runner.start("Download " + rel["tag"], [
             PyStep("Downloading", fetch), PyStep("Verifying", verify), PyStep("Unpacking", unpack),
@@ -1565,16 +1705,31 @@ class InstallPage(QWidget):
         loc = self.local()
         rel = self.app.release
         shown = rel["name"] if rel.get("custom") else rel["tag"]
-        box = QMessageBox(QMessageBox.Warning, "Install",
-                          f"Write {shown} to the Cosmo?\n\nThis erases the data "
-                          "partition: apps, photos, messages, files. Writing takes several minutes.",
-                          QMessageBox.Cancel, self)
-        go = box.addButton("Erase and install", QMessageBox.AcceptRole)
+        manifest = (loc or {}).get("manifest")
+        if manifest:
+            parts_list = core.manifest_partitions(manifest)
+            part_map = {"boot": loc["boot"], "dtbo": loc["dtbo"], "userdata": loc["rootfs"]}
+            parts = [p for p in parts_list if p in part_map]
+            paths = [part_map[p] for p in parts]
+            has_userdata = "userdata" in parts
+        else:
+            parts = ["boot", "dtbo", "userdata"]
+            paths = [loc["boot"], loc["dtbo"], loc["rootfs"]]
+            has_userdata = True
+        if has_userdata:
+            warn = (f"Write {shown} to the Cosmo?\n\nThis erases the data "
+                    "partition: apps, photos, messages, files. Writing takes several minutes.")
+            go_text = "Erase and install"
+        else:
+            warn = (f"Write {shown} to the Cosmo?\n\nThis writes {', '.join(parts)}. "
+                    "Your data partition is not changed.")
+            go_text = "Install"
+        box = QMessageBox(QMessageBox.Warning, "Install", warn, QMessageBox.Cancel, self)
+        go = box.addButton(go_text, QMessageBox.AcceptRole)
         box.exec()
         if box.clickedButton() is not go:
             return
-        files = [loc["boot"], loc["dtbo"], loc["rootfs"]]
-        for part, path in zip(("boot", "dtbo", "userdata"), files):
+        for part, path in zip(parts, paths):
             room = self.app.partitions.get(part, {}).get("size")
             try:
                 size = os.path.getsize(path)
@@ -1597,8 +1752,8 @@ class InstallPage(QWidget):
             else:
                 QMessageBox.warning(self, "Install", "The install stopped part way. Press Install "
                                                      "again to retry: it writes the same files.")
-        self.win.runner.start("Install", [MtkStep("Writing boot, dtbo and userdata",
-                                                  ["w", "boot,dtbo,userdata", ",".join(files)])],
+        self.win.runner.start("Install", [MtkStep(f"Writing {', '.join(parts)}",
+                                                  ["w", ",".join(parts), ",".join(paths)])],
                               on_finish=finished)
 
     def refresh(self):
@@ -1688,6 +1843,7 @@ class InstallPage(QWidget):
         self.del_btn.setVisible(bool(loc))
         self.del_btn.setEnabled(not busy)
         self.own_btn.setEnabled(not busy)
+        self.manifest_btn.setEnabled(not busy)
 
         clear_layout(self.step_rows)
         dev = app.device
@@ -1695,6 +1851,8 @@ class InstallPage(QWidget):
         can = app.ready and not busy and cosmo
         scr = app.screen
         backup = app.backup_of_this_unit()
+        manifest = (loc or {}).get("manifest")
+        supported_screens = manifest.get("screens") if manifest else ["nt36672"]
 
         def row(n, title, state, kind, detail, btn=None):
             r = QHBoxLayout()
@@ -1722,16 +1880,17 @@ class InstallPage(QWidget):
         if scr is None:
             row(1, "Screen check", "To do", "neutral", "Reads which screen this Cosmo has. Changes nothing.",
                 self._b("Check screen", self.screen_check, can))
-        elif scr[0] == "nt36672":
-            row(1, "Screen check", "Supported", "ok", f"NT36672 screen ({scr[1]}).")
+        elif scr[0] in supported_screens:
+            row(1, "Screen check", "Supported", "ok", f"{scr[0].upper()} screen ({scr[1]}).")
         elif scr[0] == "ssd2092":
             row(1, "Screen check", "Stop", "fail",
                 f"SSD2092 screen ({scr[1]}). Do not install the release image: it needs a kernel "
                 "built for this screen.",
                 self._link("SSD2092 guide", core.LINKS["cosmo_ssd2092"]))
         else:
-            row(1, "Screen check", "Unknown", "fail",
-                f"No supported screen ID found ({scr[1]}). Stop, and ask on the issue tracker.")
+            row(1, "Screen check", "Not supported", "fail",
+                f"This Cosmo has a {scr[0]} screen ({scr[1]}), which is not supported by "
+                f"this image (needs {', '.join(supported_screens)}).")
 
         if backup:
             row(2, "Backup", "Done", "ok", "Backup of this unit from "
@@ -1748,7 +1907,7 @@ class InstallPage(QWidget):
         why = []
         if not loc:
             why.append("download the release")
-        if not (scr and scr[0] == "nt36672"):
+        if not (scr and scr[0] in supported_screens):
             why.append("pass the screen check")
         if not backup:
             why.append("make a backup")
@@ -1757,12 +1916,16 @@ class InstallPage(QWidget):
             # Finish only appears once the install has succeeded.
             row(5, "Finish", "Next", "ready", "Restarts the Cosmo into Debian. The first start takes "
                 "a little longer, then setup opens by itself.",
-                self._b("Finish and restart", self.win.device_page.finish, app.ready and not busy,
-                        "primary"))
+                self._b("Disconnect and boot", self.win.device_page.finish, app.ready and not busy,
+                        "danger"))
         else:
+            if manifest:
+                write_parts = core.manifest_partitions(manifest)
+                write_desc = "Writes " + ", ".join(write_parts) + "."
+            else:
+                write_desc = "Writes boot, dtbo and the Debian image."
             row(4, "Install", "Ready" if ready else "Waiting", "ok" if ready else "neutral",
-                "Writes boot, dtbo and the Debian image."
-                + (" First: " + ", ".join(why) + "." if why else ""),
+                write_desc + (" First: " + ", ".join(why) + "." if why else ""),
                 self._b("Install…", self.install, ready, "primary"))
 
     def _b(self, text, slot, enabled, kind="secondary"):

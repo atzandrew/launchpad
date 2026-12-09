@@ -605,10 +605,15 @@ def _parse_release(rel):
         return None
     assets = {}
     for a in rel.get("assets", []):
+        if a["name"] == "manifest.json":
+            assets["manifest"] = {"name": "manifest.json", "size": a["size"],
+                                  "url": a["browser_download_url"]}
         for role, pat in ASSET_PATTERNS.items():
             if pat.match(a["name"]) and NAME_OK.match(a["name"]):
                 assets[role] = {"name": a["name"], "size": a["size"], "url": a["browser_download_url"]}
     missing = [r for r in ASSET_PATTERNS if r not in assets]
+    if "manifest" in assets and "sums" in missing:
+        missing.remove("sums")
     return {"tag": tag, "name": rel.get("name") or tag, "published": rel.get("published_at") or "",
             "url": rel.get("html_url", ""), "assets": assets, "missing": missing,
             "prerelease": bool(rel.get("prerelease")), "latest": False, "online": True}
@@ -821,3 +826,107 @@ def open_folder(path):
         subprocess.Popen(["open", path])
     else:
         subprocess.Popen(["xdg-open", path], env=mtk_env())
+
+
+# ---------------------------------------------------------------- manifests
+
+MANIFEST_FORMAT = 1
+
+
+def parse_manifest(source):
+    """Parse and validate a manifest.json.
+
+    source: a file path, a JSON string or a dict.
+    Returns the validated dict; raises ValueError on problems.
+    """
+    if isinstance(source, dict):
+        data = source
+    elif isinstance(source, str) and not source.lstrip().startswith("{"):
+        with open(source, encoding="utf-8") as f:
+            data = json.load(f)
+    else:
+        data = json.loads(source)
+    fmt = data.get("format")
+    if not isinstance(fmt, int) or fmt < 1:
+        raise ValueError("Missing or invalid 'format' in the manifest.")
+    if fmt > MANIFEST_FORMAT:
+        raise ValueError(
+            f"Manifest format {fmt} is newer than this version of {APP_NAME}. "
+            f"Update {APP_NAME} to use it.")
+    files = data.get("files")
+    if not files or not isinstance(files, list):
+        raise ValueError("No files listed in the manifest.")
+    seen = set()
+    for entry in files:
+        part = entry.get("partition")
+        if not part or not isinstance(part, str):
+            raise ValueError("A file entry is missing 'partition'.")
+        if part in seen:
+            raise ValueError(f"Duplicate partition '{part}'.")
+        seen.add(part)
+        if not entry.get("url"):
+            raise ValueError(f"File entry '{part}' has no URL.")
+        h = entry.get("sha256")
+        if h is not None and (not isinstance(h, str) or not re.match(r"^[0-9a-f]{64}$", h)):
+            raise ValueError(f"Invalid sha256 for '{part}'.")
+    return data
+
+
+def resolve_manifest_local(manifest, base_dir):
+    """Resolve relative URLs in a manifest to local file paths.
+
+    Adds a 'path' key to each file entry.  Returns a list of
+    (partition, problem) for files that do not exist locally.
+    """
+    problems = []
+    for entry in manifest["files"]:
+        url = entry["url"]
+        if url.startswith("http://") or url.startswith("https://"):
+            problems.append((entry["partition"], "remote URL (use a local manifest)"))
+            continue
+        path = url if os.path.isabs(url) else os.path.join(base_dir, url)
+        path = os.path.normpath(path)
+        if os.path.isfile(path):
+            entry["path"] = path
+        else:
+            problems.append((entry["partition"], f"not found: {path}"))
+    return problems
+
+
+def manifest_check_device(manifest, ident):
+    """Check the manifest against the connected device.  (ok, message)."""
+    hwcode = manifest.get("hwcode")
+    if hwcode is not None:
+        want = int(hwcode, 0) if isinstance(hwcode, str) else hwcode
+        got = ident.get("hwcode")
+        if got is None:
+            return False, "Cannot read the connected device's chip ID."
+        if got != want:
+            return False, (f"This image is for device 0x{want:x}, "
+                           f"but the connected device is 0x{got:x}.")
+    if manifest.get("device") == "cosmo" and not ident.get("is_cosmo"):
+        return False, "This image is for the Cosmo Communicator."
+    return True, ""
+
+
+def manifest_check_screen(manifest, screen_result):
+    """Check the manifest's screen list.  (ok, message)."""
+    screens = manifest.get("screens")
+    if not screens:
+        return True, ""
+    if screen_result is None:
+        return False, "Run the screen check first."
+    if screen_result[0] not in screens:
+        return False, (f"This image needs a {' or '.join(screens)} screen, "
+                       f"but this Cosmo has a {screen_result[0]} screen.")
+    return True, ""
+
+
+def manifest_partitions(manifest):
+    """Partition names the manifest wants to write, in order."""
+    return [f["partition"] for f in manifest["files"]]
+
+
+def manifest_file_map(manifest):
+    """partition -> file entry."""
+    return {f["partition"]: f for f in manifest["files"]}

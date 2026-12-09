@@ -3,3 +3,7 @@ __pycache__/
 # mtkclient session files
 .state
 hwparam.json
+# PyInstaller
+build/
+dist/
+*.egg-info/
