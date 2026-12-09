@@ -18,7 +18,7 @@ import time
 import urllib.request
 
 APP_NAME = "Launchpad"
-VERSION = "0.1.0"
+VERSION = "0.7.0"
 
 RELEASE_REPO = "atzandrew/cosmo-linux618"
 COSMO_HWCODE = 0x788  # MT6771
@@ -49,6 +49,7 @@ LINKS = {
     "zstd": "https://github.com/facebook/zstd/releases",
     "cosmo_install": "https://github.com/atzandrew/cosmo-linux618/blob/main/docs/install.md",
     "cosmo_ssd2092": "https://github.com/atzandrew/cosmo-linux618/blob/main/docs/ssd2092.md",
+    "launchpad": "https://github.com/atzandrew/launchpad",
 }
 
 
