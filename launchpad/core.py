@@ -563,6 +563,14 @@ def list_backups(paths):
                 m = json.load(f)
         except (OSError, ValueError):
             continue
+        # Backups made before 0.1.0's fix listed the partition table copies
+        # written by mtk rl as partitions; move them out so restore never offers them.
+        parts = m.setdefault("partitions", {})
+        tables = m.setdefault("table_files", {})
+        for fn in TABLE_FILES:
+            name = fn[:-4]
+            if name in parts:
+                tables[name] = parts.pop(name)
         m["name"] = d
         m["path"] = full
         m["total_size"] = sum(p["size"] for p in m.get("partitions", {}).values())

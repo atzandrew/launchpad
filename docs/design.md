@@ -161,8 +161,8 @@ Steps, each with a confirm:
 
 ## Open questions
 
-- Are `meid` and `socid` filled in on every Cosmo and every mtkclient
-  version?
+- `meid`, `socid` and `cid` are all reported on a real Cosmo with
+  mtkclient 2.1.4 (2026-12-09). Other mtkclient versions: unchecked.
 - How to detect whether the bootloader is already unlocked.
 - Exact list of Cosmo bootloader partitions, from `printgpt` on a unit.
 - Windows test machine.
