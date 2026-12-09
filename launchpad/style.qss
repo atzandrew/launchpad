@@ -172,3 +172,24 @@ QToolTip { background: #1d2033; color: #ffffff; border: none; padding: 6px 8px; 
 /* ---------- backup monitor ---------- */
 #bigBar { border-radius: 5px; background: #eceef6; }
 #bigBar::chunk { border-radius: 5px; background: #5b5bf0; }
+
+/* ---------- version picker ---------- */
+QComboBox {
+    border: 1px solid #d9dcea;
+    border-radius: 10px;
+    padding: 8px 14px;
+    background: #ffffff;
+    font-weight: 700;
+}
+QComboBox:hover { border-color: #5b5bf0; }
+QComboBox:disabled { color: #a6a9bf; background: #f4f5fa; }
+QComboBox::drop-down { border: none; width: 28px; }
+QComboBox QAbstractItemView {
+    border: 1px solid #e6e8f2;
+    border-radius: 8px;
+    background: #ffffff;
+    selection-background-color: #ececfd;
+    selection-color: #1d2033;
+    padding: 4px;
+    outline: none;
+}

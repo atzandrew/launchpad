@@ -590,23 +590,58 @@ ASSET_PATTERNS = {
 TAG_OK = re.compile(r"^[0-9A-Za-z._-]+$")
 
 
-def fetch_latest_release():
-    req = urllib.request.Request(f"https://api.github.com/repos/{RELEASE_REPO}/releases/latest",
-                                 headers={"User-Agent": USER_AGENT,
-                                          "Accept": "application/vnd.github+json"})
-    with urllib.request.urlopen(req, timeout=30) as r:
-        rel = json.load(r)
+def _parse_release(rel):
     tag = rel["tag_name"]
     if not TAG_OK.match(tag):
-        raise ValueError(f"unexpected release tag {tag!r}")
+        return None
     assets = {}
     for a in rel.get("assets", []):
         for role, pat in ASSET_PATTERNS.items():
             if pat.match(a["name"]) and NAME_OK.match(a["name"]):
                 assets[role] = {"name": a["name"], "size": a["size"], "url": a["browser_download_url"]}
     missing = [r for r in ASSET_PATTERNS if r not in assets]
-    return {"tag": tag, "name": rel.get("name") or tag, "published": rel.get("published_at", ""),
-            "url": rel.get("html_url", ""), "assets": assets, "missing": missing}
+    return {"tag": tag, "name": rel.get("name") or tag, "published": rel.get("published_at") or "",
+            "url": rel.get("html_url", ""), "assets": assets, "missing": missing,
+            "prerelease": bool(rel.get("prerelease")), "latest": False, "online": True}
+
+
+def fetch_releases():
+    """All published releases, newest first. The newest full release is marked latest."""
+    req = urllib.request.Request(f"https://api.github.com/repos/{RELEASE_REPO}/releases?per_page=50",
+                                 headers={"User-Agent": USER_AGENT,
+                                          "Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        data = json.load(r)
+    rels = [p for p in (_parse_release(x) for x in data if not x.get("draft")) if p]
+    rels.sort(key=lambda x: x["published"], reverse=True)
+    for rel in rels:
+        if not rel["prerelease"] and not rel["missing"]:
+            rel["latest"] = True
+            break
+    return rels
+
+
+def downloaded_tags(paths):
+    """Tags with a verified, unpacked download on disk."""
+    out = []
+    for tag in sorted(os.listdir(paths.downloads)):
+        if TAG_OK.match(tag) and local_release(paths, tag):
+            out.append(tag)
+    return out
+
+
+def offline_release(paths, tag):
+    """A release entry built from a local download only (GitHub not reachable)."""
+    ready = local_release(paths, tag)
+    return {"tag": tag, "name": tag, "published": ready.get("published", ""), "url": "",
+            "assets": {}, "missing": [], "prerelease": False, "latest": False, "online": False}
+
+
+def delete_download(paths, tag):
+    d = os.path.abspath(release_dir(paths, tag))
+    if os.path.dirname(d) != os.path.abspath(paths.downloads):
+        raise ValueError(f"not a download folder: {d}")
+    shutil.rmtree(d)
 
 
 def download(url, dest, progress=None, cancelled=None):

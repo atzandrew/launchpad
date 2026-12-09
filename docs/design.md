@@ -123,10 +123,20 @@ and `wl`, which use the directory given on the command line. Launchpad:
 
 ## Download
 
-- GitHub API (unauthenticated): latest release of
-  `atzandrew/cosmo-linux618`, list of assets.
+- GitHub API (unauthenticated): every published release of
+  `atzandrew/cosmo-linux618`, newest first. The newest full release (not
+  a pre-release, all files present) is marked latest.
+- Checked automatically the first time the Install page opens, and
+  again whenever the user presses "Check for updates" (always
+  available, even when the latest release is already downloaded).
+- A version picker lists all releases. Choosing an older one shows a
+  warning that newer releases fix bugs, with the release notes link.
+  The choice is remembered.
 - Download with resume; verify every file against `SHA256SUMS`;
-  decompress the `.img.zst`.
+  decompress the `.img.zst`. "Download again" deletes the local copy
+  and fetches it fresh; "Delete download" frees the space.
+- Downloads stay usable offline: if GitHub cannot be reached, verified
+  downloads still appear in the picker and can be installed.
 - Check free disk space first (compressed plus decompressed image).
 - Planned: a `manifest.json` asset in each release (device, `hwcode`,
   partition to file mapping, SHA-256), so Launchpad does not depend on

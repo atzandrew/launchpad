@@ -17,7 +17,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QDialog, QDialogButtonBox, QFileDialog,
-    QGridLayout,
+    QComboBox, QGridLayout,
     QFrame, QHBoxLayout, QHeaderView, QLabel, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar,
     QPushButton, QScrollArea, QSizePolicy, QStackedWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout,
     QWidget,
@@ -340,8 +340,10 @@ class AppState(QObject):
         self.partitions = {}
         self.gpt_text = ""
         self.screen = None      # ("nt36672"|..., details)
-        self.release = None     # latest release info from GitHub
+        self.releases = []      # all releases from GitHub, newest first
         self.release_error = ""
+        self.release_checked = None  # time of the last successful check
+        self.selected_tag = self.config.get("selected_tag")
 
     def run_checks(self):
         mtk_check, cmd = core.check_mtk(self.config)
@@ -378,6 +380,32 @@ class AppState(QObject):
             if not b.get("problems"):
                 return b
         return None
+
+    def latest_release(self):
+        return next((r for r in self.releases if r["latest"]), None)
+
+    def all_releases(self):
+        """Releases from GitHub plus downloads that GitHub no longer lists (or offline)."""
+        rels = list(self.releases)
+        known = {r["tag"] for r in rels}
+        for tag in core.downloaded_tags(self.paths):
+            if tag not in known:
+                rels.append(core.offline_release(self.paths, tag))
+        return rels
+
+    @property
+    def release(self):
+        """The release chosen on the Install page (default: the latest)."""
+        rels = self.all_releases()
+        for r in rels:
+            if r["tag"] == self.selected_tag:
+                return r
+        return self.latest_release() or (rels[0] if rels else None)
+
+    def select_release(self, tag):
+        self.selected_tag = tag
+        self.config.set("selected_tag", tag)
+        self.changed.emit()
 
     def local_release(self):
         return core.local_release(self.paths, self.release["tag"]) if self.release else None
@@ -456,9 +484,16 @@ def clear_layout(lay):
         item = lay.takeAt(0)
         w = item.widget()
         if w:
+            # Detach now: deleteLater alone leaves the old widget drawn until the
+            # event loop gets round to deleting it, overlapping the new one.
+            w.hide()
+            w.setParent(None)
             w.deleteLater()
         elif item.layout():
-            clear_layout(item.layout())
+            sub = item.layout()
+            clear_layout(sub)
+            sub.setParent(None)
+            sub.deleteLater()
 
 
 def page(title, subtitle):
@@ -1142,20 +1177,34 @@ class InstallPage(QWidget):
         super().__init__()
         self.app, self.win = app, win
         self.unlocked_ack = False
-        outer, lay = page("Install", "Installs the latest Debian release for the Cosmo. This "
-                                     "erases the data partition: apps, photos, messages, files.")
+        self._filling = False
+        outer, lay = page("Install", "Installs a Debian release for the Cosmo: the latest one, or "
+                                     "an older one if you choose. This erases the data partition: "
+                                     "apps, photos, messages, files.")
         QVBoxLayout(self).addWidget(outer)
         self.layout().setContentsMargins(0, 0, 0, 0)
 
         rel_card, rl = card("Release")
+        pick = QHBoxLayout()
+        self.version_box = QComboBox()
+        self.version_box.setMinimumWidth(380)
+        self.version_box.currentIndexChanged.connect(self.version_chosen)
+        pick.addWidget(self.version_box)
+        self.local_pill = pill("", "neutral")
+        pick.addWidget(self.local_pill)
+        pick.addStretch()
+        rl.addLayout(pick)
         self.rel_body = QVBoxLayout()
+        self.rel_body.setSpacing(8)
         rl.addLayout(self.rel_body)
         r = QHBoxLayout()
-        self.check_btn = button("Check for the latest release", "secondary", self.fetch)
+        self.check_btn = button("Check for updates", "secondary", self.fetch)
         self.dl_btn = button("Download", "primary", self.download)
+        self.del_btn = button("Delete download", "ghost", self.delete_download)
         r.addWidget(self.check_btn)
         r.addWidget(self.dl_btn)
         r.addStretch()
+        r.addWidget(self.del_btn)
         rl.addLayout(r)
         lay.addWidget(rel_card)
 
@@ -1172,21 +1221,57 @@ class InstallPage(QWidget):
 
     def fetch(self):
         def work(report, cancelled):
-            report("Asking GitHub for the latest release")
+            report("Asking GitHub for the list of releases")
             try:
-                self.app.release = core.fetch_latest_release()
-                self.app.release_error = ""
+                rels = core.fetch_releases()
             except Exception as e:  # noqa: BLE001
                 self.app.release_error = str(e)
                 raise
-        self.win.runner.start("Check for release", [PyStep("Checking GitHub", work)],
+            self.app.releases = rels
+            self.app.release_error = ""
+            self.app.release_checked = time.strftime("%H:%M")
+            latest = self.app.latest_release()
+            report(f"{len(rels)} releases; latest is {latest['tag'] if latest else 'none'}")
+        self.win.runner.start("Check for updates", [PyStep("Checking GitHub", work)],
                               on_finish=lambda ok, m: self.app.changed.emit())
+
+    def auto_check(self):
+        """Check GitHub the first time the page is opened in a session."""
+        if not self.app.release_checked and not self.app.release_error and not self.win.runner.running():
+            self.fetch()
+
+    def version_chosen(self, idx):
+        if self._filling or idx < 0:
+            return
+        tag = self.version_box.itemData(idx)
+        if tag and tag != self.app.selected_tag:
+            self.app.select_release(tag)
+
+    def delete_download(self):
+        rel = self.app.release
+        if not rel:
+            return
+        if QMessageBox.question(self, "Delete download",
+                                f"Delete the downloaded files of {rel['tag']}? You can download "
+                                "them again later.") != QMessageBox.Yes:
+            return
+        try:
+            core.delete_download(self.app.paths, rel["tag"])
+        except OSError as e:
+            QMessageBox.warning(self, "Delete download", str(e))
+        self.app.changed.emit()
 
     def local(self):
         return self.app.local_release()
 
     def download(self):
         app, rel = self.app, self.app.release
+        if self.local():
+            if QMessageBox.question(self, "Download again",
+                                    f"{rel['tag']} is already downloaded and verified. Delete it and "
+                                    "download it again from GitHub?") != QMessageBox.Yes:
+                return
+            core.delete_download(app.paths, rel["tag"])
         d = core.release_dir(app.paths, rel["tag"])
         a = rel["assets"]
         need = sum(x["size"] for x in a.values())
@@ -1229,7 +1314,8 @@ class InstallPage(QWidget):
                 core.decompress_zstd(zst, img, lambda dn, t: report("", dn, t), cancelled)
                 os.remove(zst)
             with open(os.path.join(d, "ready.json"), "w", encoding="utf-8") as f:
-                json.dump({"tag": rel["tag"], "boot": os.path.join(d, a["boot"]["name"]),
+                json.dump({"tag": rel["tag"], "published": rel["published"],
+                           "boot": os.path.join(d, a["boot"]["name"]),
                            "dtbo": os.path.join(d, a["dtbo"]["name"]), "rootfs": img}, f, indent=2)
 
         self.win.runner.start("Download " + rel["tag"], [
@@ -1287,31 +1373,74 @@ class InstallPage(QWidget):
         busy = self.win.runner.running()
         rel = app.release
         loc = self.local()
+        latest = app.latest_release()
+        downloaded = set(core.downloaded_tags(app.paths))
+
+        self._filling = True
+        self.version_box.clear()
+        for r in app.all_releases():
+            bits = [r["tag"]]
+            if r["latest"]:
+                bits.append("latest")
+            if r["prerelease"]:
+                bits.append("pre-release")
+            if r["published"]:
+                bits.append(r["published"][:10])
+            if r["tag"] in downloaded:
+                bits.append("downloaded")
+            if not r["online"]:
+                bits.append("not on GitHub")
+            self.version_box.addItem("  ·  ".join(bits), r["tag"])
+            if rel and r["tag"] == rel["tag"]:
+                self.version_box.setCurrentIndex(self.version_box.count() - 1)
+        if not self.version_box.count():
+            self.version_box.addItem("No releases yet: check for updates", None)
+        self._filling = False
+        self.version_box.setEnabled(not busy and self.version_box.count() > 0 and rel is not None)
+        self.local_pill.setVisible(rel is not None)
+        self.local_pill.setText("Downloaded" if loc else "Not downloaded")
+        self.local_pill.setProperty("kind", "ok" if loc else "neutral")
+        self.local_pill.style().unpolish(self.local_pill)
+        self.local_pill.style().polish(self.local_pill)
+
         clear_layout(self.rel_body)
         if rel:
-            head = QHBoxLayout()
-            t = QLabel(rel["name"])
-            t.setObjectName("bigValue")
-            head.addWidget(t)
-            head.addStretch()
-            head.addWidget(pill("Downloaded" if loc else "Not downloaded", "ok" if loc else "neutral"))
-            self.rel_body.addLayout(head)
-            when = rel["published"][:10]
-            size = sum(x["size"] for x in rel["assets"].values())
-            self.rel_body.addWidget(label(f"Published {when}  ·  download {core.human_size(size)}",
-                                          "muted"))
-            lk = QLabel(f'<a href="{rel["url"]}">Release notes ↗</a>')
-            lk.setOpenExternalLinks(True)
-            self.rel_body.addWidget(lk)
+            bits = []
+            if rel["published"]:
+                bits.append("Published " + rel["published"][:10])
+            if rel["assets"]:
+                bits.append("download " + core.human_size(sum(x["size"] for x in rel["assets"].values())))
+            if bits:
+                self.rel_body.addWidget(label("  ·  ".join(bits), "muted"))
+            if rel["url"]:
+                lk = QLabel(f'<a href="{rel["url"]}">Release notes ↗</a>')
+                lk.setOpenExternalLinks(True)
+                self.rel_body.addWidget(lk)
+            if latest and rel["tag"] != latest["tag"]:
+                self.rel_body.addWidget(label(
+                    f"⚠  {rel['tag']} is an older release. The latest is {latest['tag']}; newer "
+                    "releases fix bugs, so read the release notes before choosing an older one.",
+                    "warnBox"))
             if rel["missing"]:
                 self.rel_body.addWidget(label("This release is missing files Launchpad needs: "
                                               + ", ".join(rel["missing"]), "danger"))
-        elif app.release_error:
-            self.rel_body.addWidget(label("Could not reach GitHub: " + app.release_error, "danger"))
+        if app.release_error:
+            self.rel_body.addWidget(label("Could not reach GitHub: " + app.release_error
+                                          + (" Downloaded releases can still be installed."
+                                             if downloaded else ""), "danger"))
+        elif app.release_checked:
+            self.rel_body.addWidget(label(f"Checked GitHub at {app.release_checked}.", "muted"))
         else:
             self.rel_body.addWidget(label("Not checked yet.", "muted"))
-        self.check_btn.setEnabled(app.ready and not busy)
-        self.dl_btn.setEnabled(app.ready and not busy and bool(rel) and not rel["missing"] and not loc)
+        self.check_btn.setEnabled(not busy)
+        can_dl = bool(rel) and rel["online"] and not rel["missing"]
+        self.dl_btn.setText("Download again" if loc else "Download")
+        self.dl_btn.setProperty("kind", "secondary" if loc else "primary")
+        self.dl_btn.style().unpolish(self.dl_btn)
+        self.dl_btn.style().polish(self.dl_btn)
+        self.dl_btn.setEnabled(not busy and can_dl)
+        self.del_btn.setVisible(bool(loc))
+        self.del_btn.setEnabled(not busy)
 
         clear_layout(self.step_rows)
         dev = app.device
@@ -1541,6 +1670,8 @@ class MainWindow(QMainWindow):
     def show_page(self, i):
         self.stack.setCurrentIndex(i)
         self.nav_buttons[i].setChecked(True)
+        if self.stack.widget(i) is self.install_page and self.app.ready:
+            self.install_page.auto_check()
 
     def refresh(self):
         ready = self.app.ready
