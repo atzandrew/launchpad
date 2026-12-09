@@ -245,6 +245,10 @@ class Runner(QObject):
         self._replace = carriage
         self._watch(text)
 
+    _MTK_PROGRESS = re.compile(
+        r"(\d+(?:\.\d+)?)%\s*Write:\s*\(0x([0-9a-fA-F]+)/0x([0-9a-fA-F]+)\)"
+        r"(?:,\s*([\d.]+)\s*MB/s)?")
+
     def _watch(self, text):
         if core.WAITING_FOR_DEVICE in text:
             if self.step.guard:
@@ -258,6 +262,24 @@ class Runner(QObject):
         elif self.connect_timer.isActive() and text.strip(" .") != "":
             self.connect_timer.stop()
             self.status.emit(self.step.label)
+        m = self._MTK_PROGRESS.search(text)
+        if m:
+            pct = float(m.group(1))
+            done_bytes = int(m.group(2), 16)
+            total_bytes = int(m.group(3), 16)
+            rate_mbs = float(m.group(4)) if m.group(4) else 0
+            self.progress.emit(pct, 100.0)
+            parts = []
+            if rate_mbs > 0:
+                parts.append(f"{rate_mbs:.1f} MB/s")
+                remaining = total_bytes - done_bytes
+                eta_s = remaining / (rate_mbs * 1024 * 1024)
+                if eta_s >= 60:
+                    parts.append(f"~{int(eta_s) // 60}m {int(eta_s) % 60}s left")
+                elif eta_s > 0:
+                    parts.append(f"~{int(eta_s)}s left")
+            if parts:
+                self.status.emit(f"{self.step.label}  —  {'  ·  '.join(parts)}")
 
     def _connect_timeout(self):
         if self.proc:
@@ -633,6 +655,8 @@ class SetupPage(QWidget):
                     lk.setOpenExternalLinks(True)
                     lk.setObjectName("link")
                     lay.addWidget(lk)
+            if ch.status != "ok":
+                lay.addWidget(button("Recheck", "secondary", self.app.run_checks))
             self.list.addWidget(frame)
 
 
@@ -648,12 +672,8 @@ class DevicePage(QWidget):
         self.layout().setContentsMargins(0, 0, 0, 0)
 
         self.steps_card, sl = card("How to connect")
-        for i, text in enumerate(["Switch the Cosmo off and unplug it.",
-                                  "Press Connect below. Launchpad waits for the Cosmo.",
-                                  "Plug the Cosmo in. It connects within a few seconds.",
-                                  "Nothing happens? Unplug, hold the power key for about 10 s, "
-                                  "and try again."], 1):
-            sl.addWidget(label(f"{i}.  {text}"))
+        self.steps_body = sl
+        self._show_pre_connect()
         lay.addWidget(self.steps_card)
 
         self.info_card, self.info = card("Connected device")
@@ -662,7 +682,7 @@ class DevicePage(QWidget):
         lay.addWidget(self.info_card)
 
         row = QHBoxLayout()
-        self.connect_btn = button("Connect", "primary", self.connect)
+        self.connect_btn = button("Prepare to connect", "primary", self.connect)
         self.finish_btn = button("Disconnect and boot device", "danger", self.finish)
         self.forget_btn = button("Forget session", "ghost", self.forget)
         for b in (self.connect_btn, self.finish_btn):
@@ -674,7 +694,22 @@ class DevicePage(QWidget):
         app.changed.connect(self.refresh)
         win.runner.busy.connect(lambda _: self.refresh())
 
+    def _show_pre_connect(self):
+        clear_layout(self.steps_body)
+        self.steps_body.addWidget(label("Press Prepare to connect below when you are ready."))
+
+    def _show_waiting(self):
+        clear_layout(self.steps_body)
+        self.steps_body.addWidget(label(
+            "Plug the Cosmo in over USB and power it off (or reboot it). "
+            "Launchpad catches it during the first moment of boot."))
+        self.steps_body.addWidget(label(
+            "Nothing happens? Unplug, hold the power key for about 10 s, "
+            "then plug it back in.", "muted"))
+
     def connect(self):
+        self._show_waiting()
+
         def done(_out):
             ident = core.read_identity(self.app.paths)
             if not ident:
@@ -690,8 +725,14 @@ class DevicePage(QWidget):
             self.app.device = ident
             self.app.screen = None
             self.app.changed.emit()
-        self.win.runner.start("Connect", [MtkStep("Connecting", ["printgpt"], guard=False,
-                                                  connect=True, on_done=done)])
+
+        def finished(ok, _m):
+            if not ok:
+                self._show_pre_connect()
+
+        self.win.runner.start("Connect", [MtkStep("Waiting for device", ["printgpt"], guard=False,
+                                                  connect=True, on_done=done)],
+                              on_finish=finished)
 
     def finish(self):
         def after():
@@ -2154,6 +2195,7 @@ def main():
     state = AppState()
     win = MainWindow(state)
     state.run_checks()
-    win.show_page(0 if not state.ready else 1)
+    setup_ok = state.checks and all(c.status == "ok" for c in state.checks)
+    win.show_page(0 if not setup_ok else 1)
     win.show()
     return qapp.exec()

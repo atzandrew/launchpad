@@ -41,6 +41,27 @@ WAITING_FOR_DEVICE = "Waiting for PreLoader VCOM"
 SYSTEM = platform.system()  # "Linux", "Darwin", "Windows"
 FROZEN = getattr(sys, "frozen", False)
 
+def _detect_distro():
+    """Return a short distro family: 'debian', 'arch', 'fedora', or None."""
+    try:
+        with open("/etc/os-release", encoding="utf-8") as f:
+            text = f.read().lower()
+    except OSError:
+        return None
+    for tag in ("id=", "id_like="):
+        for line in text.splitlines():
+            if line.startswith(tag):
+                val = line.split("=", 1)[1].strip().strip('"')
+                if "debian" in val or "ubuntu" in val:
+                    return "debian"
+                if "arch" in val:
+                    return "arch"
+                if "fedora" in val or "rhel" in val or "centos" in val:
+                    return "fedora"
+    return None
+
+DISTRO = _detect_distro() if SYSTEM == "Linux" else None
+
 LINKS = {
     "mtk_install": "https://github.com/bkerler/mtkclient/blob/main/README-INSTALL.md",
     "mtk_windows": "https://github.com/bkerler/mtkclient/blob/main/README-WINDOWS.md",
@@ -234,10 +255,21 @@ class Check:
 def _mtk_help():
     items = []
     if SYSTEM == "Linux":
-        items += [("text", "Arch, EndeavourOS, Manjaro: install it from the AUR."),
-                  ("cmd", "yay -S mtkclient"),
-                  ("text", "Other distributions: follow the mtkclient install guide."),
-                  ("link", LINKS["mtk_install"], "mtkclient: Linux install guide")]
+        if DISTRO == "arch":
+            items += [("text", "Install it from the AUR:"),
+                      ("cmd", "yay -S mtkclient")]
+        elif DISTRO == "debian":
+            items += [("text", "Install mtkclient with pipx:"),
+                      ("cmd", "sudo apt install python3-full pipx git libusb-1.0-0"),
+                      ("cmd", "pipx install mtkclient")]
+        elif DISTRO == "fedora":
+            items += [("text", "Install mtkclient with pipx:"),
+                      ("cmd", "sudo dnf install python3 pipx git libusb"),
+                      ("cmd", "pipx install mtkclient")]
+        else:
+            items += [("text", "Install mtkclient with pip or pipx:"),
+                      ("cmd", "pipx install mtkclient")]
+        items.append(("link", LINKS["mtk_install"], "mtkclient: Linux install guide"))
     elif SYSTEM == "Darwin":
         items += [("text", "Follow the mtkclient install guide. It needs Homebrew's libusb."),
                   ("link", LINKS["mtk_install"], "mtkclient: macOS install guide")]
@@ -290,13 +322,18 @@ def check_usb():
     if SYSTEM == "Linux":
         if _udev_has_mtk_rule():
             return Check("usb", "USB access", "ok", "udev rule for MediaTek devices found.")
+        rule = 'SUBSYSTEM=="usb", ATTR{idVendor}=="0e8d", MODE="0666"'
+        help_ = [("text", "Create a udev rule for MediaTek devices and reload:"),
+                 ("cmd", f"echo '{rule}' | sudo tee /etc/udev/rules.d/51-mediatek.rules"
+                         " && sudo udevadm control -R && sudo udevadm trigger"),
+                 ("text", "Then unplug and replug the device.")]
+        if DISTRO == "arch":
+            help_.insert(0, ("text", "If you installed mtkclient from the AUR, the rules should already "
+                                     "be in place — try unplugging and replugging first."))
+        help_.append(("link", LINKS["mtk_install"], "mtkclient: Linux install guide"))
         return Check("usb", "USB access", "warn",
                      "No udev rule for MediaTek devices found. Without it, mtk only works as root.",
-                     [("text", "Copy the rules that come with mtkclient (Setup/Linux in its source), "
-                               "then reload udev:"),
-                      ("cmd", "sudo cp mtkclient/Setup/Linux/*.rules /etc/udev/rules.d/"),
-                      ("cmd", "sudo udevadm control -R && sudo udevadm trigger"),
-                      ("link", LINKS["mtk_install"], "mtkclient: Linux install guide")])
+                     help_)
     if SYSTEM == "Windows":
         if _usbdk_installed():
             return Check("usb", "USB access", "ok", "UsbDk driver installed.")
@@ -330,9 +367,18 @@ def check_zstd():
         return Check("zstd", "zstd (unpacking images)", "ok", "Built in.")
     if how == "program":
         return Check("zstd", "zstd (unpacking images)", "ok", "zstd program found.")
-    items = {"Linux": [("cmd", "sudo apt install zstd   # or: sudo pacman -S zstd")],
-             "Darwin": [("cmd", "brew install zstd")],
-             "Windows": [("link", LINKS["zstd"], "zstd releases")]}[SYSTEM]
+    if SYSTEM == "Linux":
+        if DISTRO == "arch":
+            items = [("cmd", "sudo pacman -S zstd")]
+        elif DISTRO == "debian":
+            items = [("cmd", "sudo apt install zstd")]
+        elif DISTRO == "fedora":
+            items = [("cmd", "sudo dnf install zstd")]
+        else:
+            items = [("text", "Install zstd with your package manager.")]
+    else:
+        items = {"Darwin": [("cmd", "brew install zstd")],
+                 "Windows": [("link", LINKS["zstd"], "zstd releases")]}[SYSTEM]
     return Check("zstd", "zstd (unpacking images)", "warn",
                  "Needed to unpack the downloaded Debian image.", items)
 
