@@ -6,12 +6,18 @@ import re
 import shutil
 import sys
 
-from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, Qt, QThread, QTimer, QUrl, Signal
+import time
+
+from PySide6.QtCore import (
+    QObject, QProcess, QProcessEnvironment, QRectF, QSize, Qt, QThread, QTimer, QUrl, Signal,
+)
 from PySide6.QtGui import (
-    QColor, QDesktopServices, QFont, QFontDatabase, QGuiApplication, QIcon, QPalette, QTextCursor,
+    QColor, QDesktopServices, QFont, QFontDatabase, QFontMetrics, QGuiApplication, QIcon, QPainter,
+    QPainterPath, QPalette, QPen, QTextCursor,
 )
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QDialog, QDialogButtonBox, QFileDialog,
+    QGridLayout,
     QFrame, QHBoxLayout, QHeaderView, QLabel, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar,
     QPushButton, QScrollArea, QSizePolicy, QStackedWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout,
     QWidget,
@@ -110,15 +116,17 @@ class Runner(QObject):
         self.connect_timer.setSingleShot(True)
         self.connect_timer.timeout.connect(self._connect_timeout)
         self.on_finish = None
+        self.active = False
 
     def running(self):
-        return self.step is not None
+        return self.active
 
     def start(self, title, steps, on_finish=None):
         if self.running():
             return False
         self.steps = list(steps)
         self.on_finish = on_finish
+        self.active = True
         self.busy.emit(True)
         self.line.emit(f"— {title} —", False)
         self._next()
@@ -170,6 +178,7 @@ class Runner(QObject):
             self._start_py()
 
     def _end(self, ok, msg):
+        self.active = False
         self.step = None
         self.proc = None
         self.worker = None
@@ -648,6 +657,223 @@ class DevicePage(QWidget):
         self.forget_btn.setEnabled(not busy)
 
 
+
+# ---------------------------------------------------------------- partition map
+
+TILE_COLORS = {
+    # state: (background, fill, text, glyph colour)
+    "waiting": ("#f4f5fa", None, "#1d2033", "#a6a9bf"),
+    "reading": ("#f4f5fa", "#d9d9fc", "#1d2033", "#5b5bf0"),
+    "done":    ("#e3f7ec", None, "#1d2033", "#17804a"),
+    "failed":  ("#fde6e8", None, "#1d2033", "#b42332"),
+    "skipped": ("#fafafc", None, "#a6a9bf", "#a6a9bf"),
+}
+
+
+class PartitionTile(QWidget):
+    """One partition: name, size, and a fill that grows while it is read."""
+
+    def __init__(self, name, size):
+        super().__init__()
+        self.name, self.size = name, size
+        self.state, self.frac = "waiting", 0.0
+        self.setMinimumSize(140, 52)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.setToolTip(f"{name}  ({core.human_size(size)})")
+
+    def sizeHint(self):
+        return QSize(170, 52)
+
+    def set(self, state, frac=None):
+        self.state = state
+        if frac is not None:
+            self.frac = max(0.0, min(1.0, frac))
+        self.update()
+
+    def paintEvent(self, _ev):
+        bg, fill, fg, glyph_col = TILE_COLORS[self.state]
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        path = QPainterPath()
+        path.addRoundedRect(r, 10, 10)
+        p.fillPath(path, QColor(bg))
+        if fill and self.frac > 0:
+            p.save()
+            p.setClipPath(path)
+            p.fillRect(QRectF(r.x(), r.y(), r.width() * self.frac, r.height()), QColor(fill))
+            p.restore()
+        border = {"reading": "#5b5bf0", "failed": "#e07a84"}.get(self.state, "#e6e8f2")
+        p.setPen(QPen(QColor(border), 1.5 if self.state == "reading" else 1))
+        p.drawPath(path)
+
+        glyph = {"done": "✓", "failed": "✗", "skipped": "–",
+                 "reading": f"{self.frac * 100:.0f}%"}.get(self.state, "")
+        f = QFont(self.font())
+        f.setPixelSize(13)
+        f.setBold(True)
+        p.setFont(f)
+        gw = QFontMetrics(f).horizontalAdvance(glyph) if glyph else 0
+        p.setPen(QColor(glyph_col))
+        if glyph:
+            p.drawText(QRectF(r.right() - gw - 12, r.y(), gw + 4, r.height()), Qt.AlignVCenter, glyph)
+        p.setPen(QColor(fg))
+        name_w = r.width() - 24 - (gw + 8 if glyph else 0)
+        p.drawText(QRectF(r.x() + 12, r.y() + 8, name_w, 18), Qt.AlignLeft | Qt.AlignVCenter,
+                   QFontMetrics(f).elidedText(self.name, Qt.ElideRight, int(name_w)))
+        f2 = QFont(self.font())
+        f2.setPixelSize(12)
+        p.setFont(f2)
+        p.setPen(QColor("#a6a9bf" if self.state == "skipped" else "#6b6f8a"))
+        sub = core.human_size(self.size) + ("  ·  skipped" if self.state == "skipped" else "")
+        p.drawText(QRectF(r.x() + 12, r.y() + 27, r.width() - 24, 16), Qt.AlignLeft | Qt.AlignVCenter, sub)
+        p.end()
+
+
+class BackupMonitor(QWidget):
+    """Partition tiles plus an overall bar for a running backup."""
+
+    COLUMNS = 4
+
+    def __init__(self):
+        super().__init__()
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 6, 0, 0)
+        lay.setSpacing(10)
+        head = QHBoxLayout()
+        self.title = QLabel()
+        self.title.setObjectName("stepTitle")
+        head.addWidget(self.title)
+        head.addStretch()
+        self.right = QLabel()
+        self.right.setObjectName("muted")
+        head.addWidget(self.right)
+        lay.addLayout(head)
+        self.bar = QProgressBar()
+        self.bar.setObjectName("bigBar")
+        self.bar.setTextVisible(False)
+        self.bar.setRange(0, 1000)
+        self.bar.setFixedHeight(10)
+        lay.addWidget(self.bar)
+        self.detail = QLabel()
+        self.detail.setObjectName("muted")
+        lay.addWidget(self.detail)
+        self.grid = QGridLayout()
+        self.grid.setSpacing(8)
+        lay.addLayout(self.grid)
+        self.tiles = {}
+        self.mode = "empty"
+        self.current = None
+        self.speed = ""
+
+    def setup(self, partitions, skip):
+        clear_layout(self.grid)
+        self.tiles = {}
+        for i, (name, info) in enumerate(partitions.items()):
+            t = PartitionTile(name, info["size"])
+            if name in skip:
+                t.set("skipped")
+            self.tiles[name] = t
+            self.grid.addWidget(t, i // self.COLUMNS, i % self.COLUMNS)
+        self.current = None
+        self.speed = ""
+        self.started = None
+
+    def _to_read(self):
+        return [t for t in self.tiles.values() if t.state != "skipped"]
+
+    def preview(self, partitions, skip):
+        self.setup(partitions, skip)
+        self.mode = "preview"
+        tiles = self._to_read()
+        self.title.setText("Partitions on this Cosmo")
+        self.right.setText(f"{len(tiles)} to read  ·  {core.human_size(sum(t.size for t in tiles))}")
+        self.bar.setVisible(False)
+        self.detail.setVisible(False)
+
+    def start(self, partitions, skip):
+        self.setup(partitions, skip)
+        self.mode = "running"
+        self.started = time.monotonic()
+        self.bar.setVisible(True)
+        self.detail.setVisible(True)
+        self.title.setText("Reading partitions")
+        self._update()
+
+    def feed(self, text, _replace=False):
+        if self.mode != "running":
+            return
+        m = core.RL_START.search(text)
+        if m and m.group(1) in self.tiles:
+            self.current = self.tiles[m.group(1)]
+            self.current.set("reading", 0.0)
+            self._update()
+            return
+        m = core.RL_DONE.search(text)
+        if m and m.group(1) in self.tiles:
+            self.tiles[m.group(1)].set("done", 1.0)
+            self.current = None
+            self._update()
+            return
+        m = core.RL_FAIL.search(text)
+        if m and m.group(1) in self.tiles:
+            self.tiles[m.group(1)].set("failed")
+            self.current = None
+            self._update()
+            return
+        m = core.MTK_PROGRESS.search(text)
+        if m and self.current is not None:
+            self.current.set("reading", float(m.group(1)) / 100)
+            if m.group(2):
+                self.speed = m.group(2).replace("MB", " MB").replace("  ", " ") + "/s"
+            self._update()
+            return
+        m = re.search(r"Checking (\S+)\.bin \((\d+)/(\d+)\)", text)
+        if m:
+            done, total = int(m.group(2)), int(m.group(3))
+            self.title.setText("Checking the backup")
+            self.right.setText(f"file {done} of {total}")
+            self.bar.setValue(int(done * 1000 / total))
+            self.detail.setText("Computing checksums so a restore can verify every file.")
+
+    def _update(self):
+        tiles = self._to_read()
+        total = sum(t.size for t in tiles) or 1
+        done_bytes = sum(t.size * (1.0 if t.state == "done" else t.frac if t.state == "reading" else 0)
+                         for t in tiles)
+        n_done = sum(1 for t in tiles if t.state == "done")
+        self.bar.setValue(int(done_bytes * 1000 / total))
+        self.right.setText(f"{n_done} of {len(tiles)} partitions")
+        bits = [f"{core.human_size(done_bytes)} of {core.human_size(total)}"]
+        if self.speed:
+            bits.append(self.speed)
+        elapsed = time.monotonic() - self.started if self.started else 0
+        if done_bytes > total * 0.01 and elapsed > 5:
+            left = elapsed * (total - done_bytes) / done_bytes
+            bits.append(f"about {int(left // 60)} min {int(left % 60):02d} s left" if left >= 60
+                        else f"about {int(left)} s left")
+        if self.current is not None:
+            bits.insert(0, f"Now: {self.current.name}")
+        self.detail.setText("  ·  ".join(bits))
+
+    def finish(self, ok, msg, removed=False):
+        if self.mode != "running":
+            return
+        self.mode = "finished"
+        if self.current is not None and self.current.state == "reading":
+            self.current.set("failed")
+        if ok:
+            elapsed = int(time.monotonic() - self.started)
+            tiles = self._to_read()
+            self.title.setText("Backup complete  ✓")
+            self.bar.setValue(1000)
+            self.right.setText(f"{len(tiles)} partitions")
+            self.detail.setText(f"{core.human_size(sum(t.size for t in tiles))} in "
+                                f"{elapsed // 60} min {elapsed % 60:02d} s. It is in the list below.")
+        else:
+            self.title.setText("Backup stopped")
+            self.detail.setText(msg + (" The incomplete backup was removed." if removed else ""))
+
 # ---------------------------------------------------------------- Backups page
 
 class BackupsPage(QWidget):
@@ -664,12 +890,17 @@ class BackupsPage(QWidget):
         new_card, nl = card("New backup", "Reads every partition except userdata (your files). "
                                           "Takes a while.")
         self.userdata_cb = QCheckBox("Also back up userdata (tens of GB, much slower)")
+        self.userdata_cb.toggled.connect(lambda _: self.refresh_monitor(force=True))
         nl.addWidget(self.userdata_cb)
         r = QHBoxLayout()
         self.backup_btn = button("Back up now", "primary", self.backup)
         r.addWidget(self.backup_btn)
         r.addStretch()
         nl.addLayout(r)
+        self.monitor = BackupMonitor()
+        nl.addWidget(self.monitor)
+        self._monitor_unit = None
+        win.runner.line.connect(self.monitor.feed)
         lay.addWidget(new_card)
 
         list_card, ll = card("Saved backups")
@@ -697,7 +928,27 @@ class BackupsPage(QWidget):
         items = self.tree.selectedItems()
         return items[0].data(0, Qt.UserRole) if items else None
 
+    def skip_set(self):
+        return set() if self.userdata_cb.isChecked() else {"userdata"}
+
+    def refresh_monitor(self, force=False):
+        """Show the partitions of the connected Cosmo, unless a backup is shown."""
+        dev = self.app.device
+        unit = core.unit_label(dev) if dev else None
+        if self.monitor.mode == "running":
+            return
+        if not dev or not self.app.partitions:
+            self.monitor.setVisible(False)
+            self.monitor.mode = "empty"
+            self._monitor_unit = None
+            return
+        self.monitor.setVisible(True)
+        if force or unit != self._monitor_unit or self.monitor.mode == "empty":
+            self.monitor.preview(self.app.partitions, self.skip_set())
+            self._monitor_unit = unit
+
     def refresh(self):
+        self.refresh_monitor()
         keep = self.selected()
         keep_name = keep["name"] if keep else None
         self.tree.clear()
@@ -749,23 +1000,27 @@ class BackupsPage(QWidget):
 
         def check(report, cancelled):
             ok, problems = core.finish_backup(bdir, ident, app.gpt_text, app.mtk_ver, userdata,
-                                              progress=lambda t: report(t), cancelled=cancelled)
+                                              progress=lambda t, d=None, n=None: report(t, d, n), cancelled=cancelled)
             if not ok:
                 raise RuntimeError("Backup finished with problems: " + "; ".join(problems))
 
         args = ["rl", bdir] + ([] if userdata else ["--skip", "userdata"])
+        self.monitor.start(app.partitions, self.skip_set())
         self.win.runner.start("Backup", [
             MtkStep("Reading partitions", args, before=before, after=after),
             PyStep("Checking the backup", check, cancellable=False),
-        ], on_finish=lambda ok, m: self.backup_finished(ok, bdir))
+        ], on_finish=lambda ok, m: self.backup_finished(ok, m, bdir))
 
-    def backup_finished(self, ok, bdir):
+    def backup_finished(self, ok, msg, bdir):
+        removed = False
         if not ok:
             try:
-                if core.remove_incomplete_backup(self.app.paths, bdir):
+                removed = core.remove_incomplete_backup(self.app.paths, bdir)
+                if removed:
                     self.win.activity.add_line("Removed the incomplete backup folder.", False)
             except OSError as e:
                 self.win.activity.add_line(f"Could not remove the incomplete backup {bdir}: {e}", False)
+        self.monitor.finish(ok, msg, removed)
         self.app.changed.emit()
 
     def restore(self):
@@ -1312,7 +1567,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, ev):
         step = self.runner.step
-        if self.runner.running() and not step.cancellable:
+        if self.runner.running() and step is not None and not step.cancellable:
             if isinstance(step, MtkStep) and step.args and step.args[0] in WRITE_COMMANDS:
                 msg = ("The Cosmo is being written to. Closing now can leave it half written, "
                        "and it may not start.\n\nClose anyway?")

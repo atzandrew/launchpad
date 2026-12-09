@@ -168,3 +168,7 @@ QProgressBar::chunk { border-radius: 3px; background: #5b5bf0; }
 QDialog, QMessageBox { background: #ffffff; }
 QMessageBox QLabel { font-size: 14px; }
 QToolTip { background: #1d2033; color: #ffffff; border: none; padding: 6px 8px; border-radius: 6px; }
+
+/* ---------- backup monitor ---------- */
+#bigBar { border-radius: 5px; background: #eceef6; }
+#bigBar::chunk { border-radius: 5px; background: #5b5bf0; }

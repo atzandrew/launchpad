@@ -31,6 +31,9 @@ REQUIRED_BACKUP = ["nvdata", "nvram", "proinfo", "protect1", "boot", "dtbo"]
 # Must not be all 0x00 or all 0xff in a good backup.
 NONBLANK_BACKUP = ["nvdata", "protect1"]
 
+# Written by `mtk rl` next to the partitions: copies of the partition table.
+TABLE_FILES = {"gpt.bin", "gpt_backup.bin"}
+
 # Printed by mtk when it has no session and waits for a fresh device.
 WAITING_FOR_DEVICE = "Waiting for PreLoader VCOM"
 
@@ -394,6 +397,12 @@ def forget_session(paths):
             pass
 
 
+# mtk output while reading partitions (mtkclient 2.1.x).
+RL_START = re.compile(r"Dumping partition (\S+) with sector count")
+RL_DONE = re.compile(r"Dumped partition (\S+) as")
+RL_FAIL = re.compile(r"Failed to dump partition (\S+)")
+MTK_PROGRESS = re.compile(r"(?:Progress:|Done)\s*\|[^|]*\|\s*([\d.]+)%(?:.*?,\s*([\d.]+\s*\w+)/s)?")
+
 GPT_LINE = re.compile(r"^(\S+):\s+Offset 0x([0-9a-fA-F]+), Length 0x([0-9a-fA-F]+)")
 
 
@@ -483,12 +492,15 @@ def new_backup_dir(paths, ident):
 def finish_backup(backup_dir, ident, gpt_text, mtk_ver, userdata, progress=None, cancelled=None):
     """Hash the files, run the checks, write backup.json. Returns (ok, problems)."""
     parts = {}
+    extra = {}
     files = sorted(f for f in os.listdir(backup_dir) if f.endswith(".bin"))
     for i, fn in enumerate(files):
         path = os.path.join(backup_dir, fn)
         if progress:
-            progress(f"Checking {fn} ({i + 1}/{len(files)})")
-        parts[fn[:-4]] = {"file": fn, "size": os.path.getsize(path), "sha256": sha256_file(path, cancelled=cancelled)}
+            progress(f"Checking {fn} ({i + 1}/{len(files)})", i, len(files))
+        entry = {"file": fn, "size": os.path.getsize(path), "sha256": sha256_file(path, cancelled=cancelled)}
+        # mtk rl also saves the partition table twice; those are not partitions.
+        (extra if fn in TABLE_FILES else parts)[fn[:-4]] = entry
     problems = [f"{p}.bin is missing" for p in REQUIRED_BACKUP if p not in parts]
     for p in NONBLANK_BACKUP:
         if p in parts and is_blank(os.path.join(backup_dir, parts[p]["file"])):
@@ -505,6 +517,7 @@ def finish_backup(backup_dir, ident, gpt_text, mtk_ver, userdata, progress=None,
         "mtkclient": mtk_ver,
         "userdata": userdata,
         "partitions": parts,
+        "table_files": extra,
         "problems": problems,
         "printgpt": gpt_text,
     }
