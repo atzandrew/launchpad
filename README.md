@@ -1,37 +1,35 @@
 # Launchpad
 
-A desktop app for installing mainline Linux on Planet Computers devices
-over USB, and for backing them up and restoring them.
+Launchpad installs mainline Linux on Planet Computers devices over USB.
+It backs them up first and can restore them afterwards.
 
-**Status:** early prototype. See [docs/design.md](docs/design.md).
+It drives [mtkclient](https://github.com/bkerler/mtkclient) under the
+hood — you install mtkclient separately and Launchpad finds it, or
+links you to the right install guide for your OS.
 
-**Supported devices:** Cosmo Communicator (installs the
-[cosmo-linux618](https://github.com/atzandrew/cosmo-linux618) releases).
+Currently supports the **Cosmo Communicator**, installing
+[cosmo-linux618](https://github.com/atzandrew/cosmo-linux618) releases.
 Gemini PDA and Astro Slide are planned.
 
-Launchpad is not affiliated with Planet Computers. It does not flash
-anything by itself: it drives [mtkclient](https://github.com/bkerler/mtkclient),
-which you install separately. Launchpad detects it and links to its
-install guides when it is missing.
+Not affiliated with Planet Computers.
 
-## What it does
+## Features
 
-- **Setup:** checks for mtkclient, USB access and zstd, with install
-  hints for your OS.
-- **Device:** connects once; the Cosmo stays connected for every later
-  step until you press Finish. Shows the chip and unit ID.
-- **Backups:** reads every partition except userdata (optionally with
-  it), checks the result, lists saved backups. Restores selected
-  partitions, with a warning when the backup comes from another unit.
-- **Install:** downloads the latest release from GitHub, verifies it,
-  checks the screen type, and writes boot, dtbo and the Debian image.
-  Older releases, and test images that are not on GitHub ("Use my own
-  images"), can be installed too.
+- Checks your setup (mtkclient, USB permissions, zstd) and tells you
+  what's missing
+- Connects to the device once and stays connected through every step
+- Backs up and restores partitions, with checksums and cross-unit
+  warnings
+- Downloads releases from GitHub, verifies checksums, checks the screen
+  type (NT36672 / SSD2092) and picks the right images automatically
+- Supports local images via manifest.json or manual file selection
+- Handles kernel-only or full installs depending on what the release
+  includes
 
-## Running from source
+## Running
 
-Needs Python 3.10 or newer and PySide6. Every mtkclient install already
-has PySide6.
+Python 3.10+ and PySide6. If you have mtkclient installed, you already
+have PySide6.
 
 ```sh
 python3 launchpad.py
@@ -39,16 +37,16 @@ python3 launchpad.py
 
 Downloadable builds for Linux, macOS and Windows are planned.
 
-## Where it keeps its files
+## Data location
 
-| OS | Folder |
+| OS | Path |
 |---|---|
 | Linux | `~/.local/share/launchpad` |
 | macOS | `~/Library/Application Support/Launchpad` |
 | Windows | `%LOCALAPPDATA%\Launchpad` |
 
-Backups are in `backups/` there. They hold the unit's IMEI: copy them
-somewhere safe and never share them.
+Backups contain your device's IMEI. Keep them somewhere safe and don't
+share them.
 
 ## License
 
