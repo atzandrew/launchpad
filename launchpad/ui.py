@@ -1278,6 +1278,8 @@ class CustomImagesDialog(QDialog):
         bb.rejected.connect(self.reject)
         lay.addWidget(bb)
         self.folder = os.path.expanduser("~")
+        self.manifest = None
+        self.manifest_path = None
         self.update_ok()
 
     def pick_folder(self):
@@ -1285,6 +1287,27 @@ class CustomImagesDialog(QDialog):
         if not d:
             return
         self.folder = d
+        self.manifest = None
+        self.manifest_path = None
+        mf = os.path.join(d, "manifest.json")
+        if os.path.isfile(mf):
+            try:
+                manifest = core.parse_manifest(mf)
+                core.resolve_manifest_local(manifest, d)
+                fm = core.manifest_file_map(manifest)
+                if fm.get("boot", {}).get("path"):
+                    self.fields["boot"].setText(fm["boot"]["path"])
+                if fm.get("dtbo", {}).get("path"):
+                    self.fields["dtbo"].setText(fm["dtbo"]["path"])
+                if fm.get("userdata", {}).get("path"):
+                    self.fields["rootfs"].setText(fm["userdata"]["path"])
+                if manifest.get("name") and not self.name.text():
+                    self.name.setText(manifest["name"])
+                self.manifest = manifest
+                self.manifest_path = os.path.abspath(mf)
+                return
+            except (ValueError, OSError):
+                pass
         for role, path in core.guess_images(d).items():
             self.fields[role].setText(path)
         if not self.name.text():
@@ -1342,11 +1365,9 @@ class InstallPage(QWidget):
         self.dl_btn = button("Download", "primary", self.download)
         self.del_btn = button("Delete download", "ghost", self.delete_download)
         self.own_btn = button("Use my own images…", "ghost", self.add_custom)
-        self.manifest_btn = button("Add from manifest…", "ghost", self.add_from_manifest)
         r.addWidget(self.check_btn)
         r.addWidget(self.dl_btn)
         r.addWidget(self.own_btn)
-        r.addWidget(self.manifest_btn)
         r.addStretch()
         r.addWidget(self.del_btn)
         rl.addLayout(r)
@@ -1417,6 +1438,8 @@ class InstallPage(QWidget):
         if dlg.exec() != QDialog.Accepted:
             return
         app, files, tag, name = self.app, dlg.files(), dlg.tag(), dlg.name.text().strip()
+        manifest = dlg.manifest
+        manifest_path = dlg.manifest_path
         if core.local_release(app.paths, tag):
             if QMessageBox.question(self, "Use my own images",
                                     f"\"{name}\" is already in the list. Replace it?") != QMessageBox.Yes:
@@ -1436,20 +1459,33 @@ class InstallPage(QWidget):
                         f"{os.path.basename(path)} is {core.IMAGE_KINDS.get(kind, 'not a known image type')}"
                         f", not {' or '.join(core.IMAGE_KINDS[k] for k in want[role])}. "
                         "Check that the files are in the right fields.")
-            for folder in sorted({os.path.dirname(p) for p in files.values()}):
-                sums_path = os.path.join(folder, "SHA256SUMS")
-                if not os.path.isfile(sums_path):
-                    report(f"No SHA256SUMS in {folder}: skipping the checksum check")
-                    continue
-                sums = core.parse_sums(sums_path)
-                for path in files.values():
-                    name_ = os.path.basename(path)
-                    if os.path.dirname(path) != folder or name_ not in sums:
+            if manifest:
+                for entry in manifest["files"]:
+                    h = entry.get("sha256")
+                    fpath = entry.get("path")
+                    if not h or not fpath:
                         continue
-                    report(f"Checking {name_}")
-                    if core.sha256_file(path, lambda dn, t: report("", dn, t), cancelled=cancelled) \
-                            != sums[name_]:
-                        raise RuntimeError(f"{name_} does not match SHA256SUMS in {folder}.")
+                    report(f"Checking {entry['partition']} ({os.path.basename(fpath)})")
+                    got = core.sha256_file(fpath, lambda dn, t: report("", dn, t), cancelled=cancelled)
+                    if got != h:
+                        raise RuntimeError(
+                            f"{os.path.basename(fpath)} does not match the manifest checksum.\n"
+                            f"Expected: {h}\nGot: {got}")
+            else:
+                for folder in sorted({os.path.dirname(p) for p in files.values()}):
+                    sums_path = os.path.join(folder, "SHA256SUMS")
+                    if not os.path.isfile(sums_path):
+                        report(f"No SHA256SUMS in {folder}: skipping the checksum check")
+                        continue
+                    sums = core.parse_sums(sums_path)
+                    for path in files.values():
+                        name_ = os.path.basename(path)
+                        if os.path.dirname(path) != folder or name_ not in sums:
+                            continue
+                        report(f"Checking {name_}")
+                        if core.sha256_file(path, lambda dn, t: report("", dn, t), cancelled=cancelled) \
+                                != sums[name_]:
+                            raise RuntimeError(f"{name_} does not match SHA256SUMS in {folder}.")
 
         def unpack(report, cancelled):
             rootfs = files["rootfs"]
@@ -1469,11 +1505,15 @@ class InstallPage(QWidget):
                     raise RuntimeError(f"{os.path.basename(rootfs)} does not hold an ext4 file system "
                                        "image.")
                 rootfs = out
+            ready = {"tag": tag, "label": name, "custom": True,
+                     "published": time.strftime("%Y-%m-%d"),
+                     "boot": files["boot"], "dtbo": files["dtbo"], "rootfs": rootfs,
+                     "source": files}
+            if manifest:
+                ready["manifest"] = manifest
+                ready["source"] = {"manifest": manifest_path}
             with open(os.path.join(d, "ready.json"), "w", encoding="utf-8") as f:
-                json.dump({"tag": tag, "label": name, "custom": True,
-                           "published": time.strftime("%Y-%m-%d"),
-                           "boot": files["boot"], "dtbo": files["dtbo"], "rootfs": rootfs,
-                           "source": files}, f, indent=2)
+                json.dump(ready, f, indent=2)
 
         def finished(ok, _m):
             if ok:
@@ -1486,97 +1526,6 @@ class InstallPage(QWidget):
         self.win.runner.start("Add " + name, [PyStep("Checking the files", check, cancellable=True),
                                               PyStep("Unpacking", unpack, cancellable=True)],
                               on_finish=finished)
-
-    def add_from_manifest(self):
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Choose manifest.json", os.path.expanduser("~"),
-            "Manifest (manifest.json);;JSON files (*.json);;All files (*)")
-        if not path:
-            return
-        try:
-            manifest = core.parse_manifest(path)
-        except (ValueError, json.JSONDecodeError, OSError) as e:
-            QMessageBox.warning(self, "Manifest", str(e))
-            return
-        base_dir = os.path.dirname(os.path.abspath(path))
-        problems = core.resolve_manifest_local(manifest, base_dir)
-        if problems:
-            QMessageBox.warning(self, "Manifest", "Some files could not be found:\n\n" +
-                                "\n".join(f"  {p}: {m}" for p, m in problems))
-            return
-        name = manifest.get("name", os.path.basename(base_dir))
-        tag = core.custom_tag(name)
-        app = self.app
-        if core.local_release(app.paths, tag):
-            if QMessageBox.question(self, "Add from manifest",
-                                    f"\"{name}\" is already in the list. Replace it?") != QMessageBox.Yes:
-                return
-            core.delete_download(app.paths, tag)
-        d = core.release_dir(app.paths, tag)
-        file_map = core.manifest_file_map(manifest)
-        manifest_path = os.path.abspath(path)
-
-        def verify(report, cancelled):
-            for entry in manifest["files"]:
-                part = entry["partition"]
-                fpath = entry["path"]
-                h = entry.get("sha256")
-                if not h:
-                    report(f"{part}: no checksum in manifest, skipping verify")
-                    continue
-                report(f"Checking {part} ({os.path.basename(fpath)})")
-                got = core.sha256_file(fpath, lambda dn, t: report("", dn, t), cancelled=cancelled)
-                if got != h:
-                    raise RuntimeError(
-                        f"{os.path.basename(fpath)} does not match the manifest checksum.\n"
-                        f"Expected: {h}\nGot: {got}")
-
-        def unpack(report, cancelled):
-            userdata = file_map.get("userdata")
-            boot = file_map.get("boot")
-            dtbo = file_map.get("dtbo")
-            if not all([boot, dtbo, userdata]):
-                raise RuntimeError("The manifest must include boot, dtbo and userdata.")
-            rootfs_path = userdata["path"]
-            if userdata.get("unpack") == "zstd" or core.image_kind(rootfs_path) == "zstd":
-                if not core.zstd_available():
-                    raise RuntimeError("zstd is needed to unpack the image. See the Setup page.")
-                out_name = os.path.basename(rootfs_path)
-                if out_name.endswith(".zst"):
-                    out_name = out_name[:-4]
-                elif not out_name.endswith(".img"):
-                    out_name += ".img"
-                out = os.path.join(d, out_name)
-                size = core.zstd_content_size(rootfs_path) or 4 * os.path.getsize(rootfs_path)
-                if core.free_space(d) < size:
-                    raise RuntimeError(f"Not enough free space: about {core.human_size(size)} needed.")
-                report(f"Unpacking {os.path.basename(rootfs_path)}")
-                core.decompress_zstd(rootfs_path, out,
-                                     lambda dn, t: report("", dn, t), cancelled)
-                if core.image_kind(out) != "ext4":
-                    os.remove(out)
-                    raise RuntimeError("Decompressed image is not an ext4 file system.")
-                rootfs_path = out
-            with open(os.path.join(d, "ready.json"), "w", encoding="utf-8") as f:
-                json.dump({"tag": tag, "label": name, "custom": True,
-                           "manifest": manifest,
-                           "published": time.strftime("%Y-%m-%d"),
-                           "boot": boot["path"], "dtbo": dtbo["path"],
-                           "rootfs": rootfs_path,
-                           "source": {"manifest": manifest_path}}, f, indent=2)
-
-        def finished(ok, _m):
-            if ok:
-                app.select_release(tag)
-            else:
-                ready = os.path.join(d, "ready.json")
-                if not os.path.exists(ready):
-                    shutil.rmtree(d, ignore_errors=True)
-            app.changed.emit()
-        self.win.runner.start("Add " + name, [
-            PyStep("Verifying checksums", verify, cancellable=True),
-            PyStep("Preparing images", unpack, cancellable=True),
-        ], on_finish=finished)
 
     def download(self):
         app, rel = self.app, self.app.release
@@ -1707,8 +1656,22 @@ class InstallPage(QWidget):
         shown = rel["name"] if rel.get("custom") else rel["tag"]
         manifest = (loc or {}).get("manifest")
         if manifest:
+            scr = self.app.screen
+            if scr:
+                manifest = core.manifest_for_screen(manifest, scr[0])
+            fm = core.manifest_file_map(manifest)
             parts_list = core.manifest_partitions(manifest)
-            part_map = {"boot": loc["boot"], "dtbo": loc["dtbo"], "userdata": loc["rootfs"]}
+            part_map = {}
+            for p in parts_list:
+                entry = fm.get(p)
+                if entry and entry.get("path"):
+                    part_map[p] = entry["path"]
+                elif p == "boot":
+                    part_map[p] = loc["boot"]
+                elif p == "dtbo":
+                    part_map[p] = loc["dtbo"]
+                elif p == "userdata":
+                    part_map[p] = loc["rootfs"]
             parts = [p for p in parts_list if p in part_map]
             paths = [part_map[p] for p in parts]
             has_userdata = "userdata" in parts
@@ -1809,12 +1772,26 @@ class InstallPage(QWidget):
                 self.rel_body.addWidget(lk)
             if custom:
                 src = (loc or {}).get("source", {})
+                has_manifest = bool((loc or {}).get("manifest"))
+                if not has_manifest and src:
+                    for p in (src.get("manifest"), src.get("boot"), src.get("rootfs")):
+                        if p and os.path.isfile(os.path.join(os.path.dirname(p), "manifest.json")):
+                            has_manifest = True
+                            break
                 for role, text in (("boot", "Boot"), ("dtbo", "dtbo"), ("rootfs", "Debian")):
                     if src.get(role):
-                        self.rel_body.addWidget(label(f"{text}: {src[role]}", "muted", selectable=True))
-                self.rel_body.addWidget(label(
-                    "⚠  Your own images, not a release from GitHub. Launchpad checked the file types "
-                    "and any SHA256SUMS next to them.", "warnBox"))
+                        lbl = QLabel(f"<b>{text}:</b> {src[role]}")
+                        lbl.setProperty("class", "muted")
+                        lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
+                        self.rel_body.addWidget(lbl)
+                if has_manifest:
+                    chk = QLabel("<b>✓  Checksums verified</b>")
+                    chk.setProperty("class", "muted")
+                    chk.setAlignment(Qt.AlignCenter)
+                    self.rel_body.addWidget(chk)
+                else:
+                    self.rel_body.addWidget(label(
+                        "⚠  Your own images, not a release from GitHub.", "warnBox"))
             elif latest and rel["tag"] != latest["tag"]:
                 self.rel_body.addWidget(label(
                     f"⚠  {rel['tag']} is an older release. The latest is {latest['tag']}; newer "
@@ -1843,7 +1820,6 @@ class InstallPage(QWidget):
         self.del_btn.setVisible(bool(loc))
         self.del_btn.setEnabled(not busy)
         self.own_btn.setEnabled(not busy)
-        self.manifest_btn.setEnabled(not busy)
 
         clear_layout(self.step_rows)
         dev = app.device

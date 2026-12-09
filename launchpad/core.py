@@ -861,9 +861,11 @@ def parse_manifest(source):
         part = entry.get("partition")
         if not part or not isinstance(part, str):
             raise ValueError("A file entry is missing 'partition'.")
-        if part in seen:
-            raise ValueError(f"Duplicate partition '{part}'.")
-        seen.add(part)
+        key = (part, entry.get("screen"))
+        if key in seen:
+            raise ValueError(f"Duplicate partition '{part}'"
+                             + (f" for screen '{key[1]}'." if key[1] else "."))
+        seen.add(key)
         if not entry.get("url"):
             raise ValueError(f"File entry '{part}' has no URL.")
         h = entry.get("sha256")
@@ -922,11 +924,40 @@ def manifest_check_screen(manifest, screen_result):
     return True, ""
 
 
+def manifest_for_screen(manifest, screen_id):
+    """Return a copy with files filtered for one screen.
+
+    Entries with a 'screen' field matching screen_id win over entries
+    with no 'screen' field for the same partition.  The result has at
+    most one entry per partition.
+    """
+    best = {}
+    for entry in manifest["files"]:
+        part = entry["partition"]
+        s = entry.get("screen")
+        if s == screen_id:
+            best[part] = entry
+        elif s is None and part not in best:
+            best[part] = entry
+    out = dict(manifest)
+    out["files"] = list(best.values())
+    return out
+
+
 def manifest_partitions(manifest):
-    """Partition names the manifest wants to write, in order."""
-    return [f["partition"] for f in manifest["files"]]
+    """Partition names the manifest wants to write, in order (deduplicated)."""
+    seen = set()
+    result = []
+    for f in manifest["files"]:
+        if f["partition"] not in seen:
+            seen.add(f["partition"])
+            result.append(f["partition"])
+    return result
 
 
 def manifest_file_map(manifest):
-    """partition -> file entry."""
-    return {f["partition"]: f for f in manifest["files"]}
+    """partition -> file entry (first entry per partition wins)."""
+    result = {}
+    for f in manifest["files"]:
+        result.setdefault(f["partition"], f)
+    return result
