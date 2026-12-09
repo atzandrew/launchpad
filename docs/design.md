@@ -138,9 +138,8 @@ and `wl`, which use the directory given on the command line. Launchpad:
 - Downloads stay usable offline: if GitHub cannot be reached, verified
   downloads still appear in the picker and can be installed.
 - Check free disk space first (compressed plus decompressed image).
-- Planned: a `manifest.json` asset in each release (device, `hwcode`,
-  partition to file mapping, SHA-256), so Launchpad does not depend on
-  file names. Until then, file names follow the current release pattern.
+- Planned: a `manifest.json` per release (see "Release manifest"
+  below). Until then, file names follow the current release pattern.
 - GitHub caps one release asset at 2 GB; the root image is close
   (1.84 GB in beta1.2). Splitting it is a release-side change.
 
@@ -182,3 +181,57 @@ Steps, each with a confirm:
 - How to detect whether the bootloader is already unlocked.
 - Exact list of Cosmo bootloader partitions, from `printgpt` on a unit.
 - Windows test machine.
+
+## Release manifest (planned)
+
+A `manifest.json` that describes one installable set of images, so
+Launchpad does not depend on file names and testers can be pointed at
+builds that are not GitHub releases.
+
+```json
+{
+  "format": 1,
+  "name": "beta2-test1",
+  "device": "cosmo",
+  "hwcode": "0x788",
+  "screens": ["nt36672"],
+  "files": [
+    {"partition": "boot", "url": "https://…/boot.img",
+     "size": 10995712, "sha256": "…"},
+    {"partition": "dtbo", "url": "https://…/dtbo.img",
+     "size": 307, "sha256": "…"},
+    {"partition": "userdata", "url": "https://…/debian.img.zst",
+     "size": 1980000000, "sha256": "…", "unpack": "zstd"}
+  ],
+  "notes": "https://…"
+}
+```
+
+- `url` may be absolute or relative to the manifest's own location, so
+  a folder of files plus the manifest can be shared as is.
+- `size` and `sha256` are of the file as downloaded; after `unpack`,
+  the written image is checked against the partition size from the GPT.
+
+Sources:
+- **Releases:** each cosmo-linux618 release carries `manifest.json` as
+  an asset, made by a script at release time. It replaces
+  `SHA256SUMS`. Releases without one keep using the file-name patterns.
+- **Testers:** "Add from manifest…" on the Install page takes a URL or a
+  local file. It uses the same download, resume and verify path as
+  releases. Anything not from the official release repo shows the
+  "own images" warning.
+
+Checks before installing:
+- `device` and `hwcode` must match the connected unit; a mismatch is
+  refused (an Astro image on a Cosmo, for example).
+- `screens` must include the result of the screen check.
+- Only partitions named in `files` are written, so a kernel-only
+  manifest (boot and dtbo) works without changes to the app.
+- Unknown `format` versions are refused with a message to update
+  Launchpad.
+
+Work:
+1. cosmo-linux618: a script that writes `manifest.json` for a release
+   and uploads it with the other assets.
+2. Launchpad: manifest reader, "Add from manifest…", the checks above,
+   and the fallback for releases without a manifest.
