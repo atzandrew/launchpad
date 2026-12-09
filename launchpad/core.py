@@ -511,6 +511,17 @@ def finish_backup(backup_dir, ident, gpt_text, mtk_ver, userdata, progress=None)
     return not problems, problems
 
 
+BACKUP_FRESH_DAYS = 30  # older good backups get the "!" badge
+
+
+def backup_age_days(manifest):
+    try:
+        created = datetime.datetime.fromisoformat(manifest["created"])
+    except (KeyError, ValueError):
+        return None
+    return (datetime.datetime.now() - created).total_seconds() / 86400
+
+
 def list_backups(paths):
     out = []
     for d in sorted(os.listdir(paths.backups), reverse=True):

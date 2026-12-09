@@ -150,3 +150,16 @@ QProgressBar::chunk { border-radius: 3px; background: #5b5bf0; }
     border-radius: 10px;
     padding: 8px;
 }
+
+/* ---------- sidebar badges ---------- */
+#navBadge {
+    min-height: 22px;
+    max-height: 22px;
+    border-radius: 11px;
+    padding: 0px 6px;
+    font-size: 12px;
+    font-weight: 800;
+}
+#navBadge[kind="ok"]    { background: #22a861; color: #ffffff; }
+#navBadge[kind="warn"]  { background: #f0a020; color: #1d2033; }
+#navBadge[kind="ready"] { background: #7ee2a8; color: #10361f; padding: 0px 9px; }

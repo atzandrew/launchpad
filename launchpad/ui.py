@@ -337,6 +337,39 @@ class AppState(QObject):
                 return b
         return None
 
+    def newest_good_backup(self):
+        """Newest backup without problems: of the connected unit, else of any unit."""
+        if self.device:
+            return self.backup_of_this_unit()
+        for b in self.backups():
+            if not b.get("problems"):
+                return b
+        return None
+
+    def local_release(self):
+        return core.local_release(self.paths, self.release["tag"]) if self.release else None
+
+    def install_ready(self):
+        """Everything Launchpad can check before writing is done."""
+        dev = self.device
+        return (self.ready and bool(dev) and dev["is_cosmo"]
+                and self.screen is not None and self.screen[0] == "nt36672"
+                and self.backup_of_this_unit() is not None
+                and self.local_release() is not None)
+
+    def nav_badges(self):
+        """Badge per sidebar item: (kind, text) or None."""
+        setup = ("ok", "✓") if self.checks and all(c.status == "ok" for c in self.checks) else None
+        dev = self.device
+        device = ("ok", "✓") if dev and dev["is_cosmo"] else None
+        b = self.newest_good_backup()
+        backups = None
+        if b:
+            age = core.backup_age_days(b)
+            backups = ("ok", "✓") if age is not None and age <= core.BACKUP_FRESH_DAYS else ("warn", "!")
+        install = ("ready", "Ready!") if self.install_ready() else None
+        return [setup, device, backups, install]
+
 
 # ================================================================ widgets
 
@@ -862,8 +895,7 @@ class InstallPage(QWidget):
                               on_finish=lambda ok, m: self.app.changed.emit())
 
     def local(self):
-        rel = self.app.release
-        return core.local_release(self.app.paths, rel["tag"]) if rel else None
+        return self.app.local_release()
 
     def download(self):
         app, rel = self.app, self.app.release
@@ -1048,7 +1080,7 @@ class InstallPage(QWidget):
             else "neutral", "Needed once per Cosmo. Already unlocked? Skip this step.",
             None if self.unlocked_ack else self._b("Unlock…", self.unlock, can))
 
-        ready = can and scr is not None and scr[0] == "nt36672" and bool(backup) and bool(loc)
+        ready = can and app.install_ready()
         why = []
         if not loc:
             why.append("download the release")
@@ -1169,13 +1201,24 @@ class MainWindow(QMainWindow):
         sl.addSpacing(22)
         self.nav = QButtonGroup(self)
         self.nav_buttons = []
+        self.nav_badges = []
         for i, name in enumerate(["Setup", "Device", "Backups", "Install"]):
             b = QPushButton(name)
             b.setObjectName("nav")
             b.setCheckable(True)
             b.setCursor(Qt.PointingHandCursor)
+            bl = QHBoxLayout(b)
+            bl.setContentsMargins(0, 0, 10, 0)
+            bl.addStretch()
+            badge = QLabel()
+            badge.setObjectName("navBadge")
+            badge.setAlignment(Qt.AlignCenter)
+            badge.setAttribute(Qt.WA_TransparentForMouseEvents)
+            badge.setVisible(False)
+            bl.addWidget(badge)
             self.nav.addButton(b, i)
             self.nav_buttons.append(b)
+            self.nav_badges.append(badge)
             sl.addWidget(b)
         sl.addStretch()
         self.device_chip = QLabel()
@@ -1215,6 +1258,14 @@ class MainWindow(QMainWindow):
         ready = self.app.ready
         for i, b in enumerate(self.nav_buttons):
             b.setEnabled(ready or i == 0)
+        for badge, state in zip(self.nav_badges, self.app.nav_badges()):
+            badge.setVisible(state is not None)
+            if state:
+                badge.setText(state[1])
+                badge.setProperty("kind", state[0])
+                badge.setMinimumWidth(22)
+                badge.style().unpolish(badge)
+                badge.style().polish(badge)
         dev = self.app.device
         if dev:
             self.device_chip.setText(("● Cosmo connected" if dev["is_cosmo"] else "● Unsupported device")
