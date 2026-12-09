@@ -2034,9 +2034,10 @@ class MainWindow(QMainWindow):
         self.device_chip.setObjectName("deviceChip")
         self.device_chip.setWordWrap(True)
         sl.addWidget(self.device_chip)
-        ver = QLabel(f'<a href="{core.LINKS["launchpad"]}" style="text-decoration:none;color:inherit">'
-                     f'v{core.VERSION}</a>')
+        ver = QLabel(f'<a href="{core.LINKS["launchpad"]}" style="text-decoration:none;color:#ffffff">'
+                     f'Launchpad v{core.VERSION}</a>')
         ver.setObjectName("brandSub")
+        ver.setAlignment(Qt.AlignCenter)
         ver.setOpenExternalLinks(True)
         ver.setCursor(Qt.PointingHandCursor)
         sl.addWidget(ver)
