@@ -37,7 +37,9 @@ jobs:
           sudo apt-get install -y libegl1-mesa-dev
 
       - name: Install Python packages
-        run: pip install PySide6 pyinstaller zstandard mtkclient
+        run: |
+          pip install PySide6 pyinstaller zstandard pyusb pyserial pycryptodome colorama
+          pip install --no-deps mtkclient
 
       - name: Build Launchpad
         run: pyinstaller launchpad.spec
