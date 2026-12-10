@@ -3,7 +3,7 @@
 Builds a one-file binary on Linux and Windows, and a .app bundle on
 macOS.  Run from the repo root:
 
-    pip install pyinstaller PySide6
+    pip install pyinstaller PySide6 zstandard
     pyinstaller launchpad.spec
 """
 import os

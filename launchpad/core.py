@@ -353,7 +353,12 @@ def check_usb():
 def zstd_available():
     try:
         import compression.zstd  # noqa: F401  (Python 3.14+)
-        return "python"
+        return "stdlib"
+    except ImportError:
+        pass
+    try:
+        import zstandard  # noqa: F401
+        return "zstandard"
     except ImportError:
         pass
     if shutil.which("zstd", path=_user_path()):
@@ -363,7 +368,7 @@ def zstd_available():
 
 def check_zstd():
     how = zstd_available()
-    if how == "python":
+    if how in ("stdlib", "zstandard"):
         return Check("zstd", "zstd (unpacking images)", "ok", "Built in.")
     if how == "program":
         return Check("zstd", "zstd (unpacking images)", "ok", "zstd program found.")
@@ -812,7 +817,8 @@ def zstd_content_size(path):
 def decompress_zstd(src, dst, progress=None, cancelled=None):
     tmp = dst + ".part"
     total = zstd_content_size(src)
-    if zstd_available() == "python":
+    how = zstd_available()
+    if how == "stdlib":
         from compression import zstd
         done = 0
         with zstd.open(src, "rb") as fin, open(tmp, "wb") as fout:
@@ -824,6 +830,18 @@ def decompress_zstd(src, dst, progress=None, cancelled=None):
                     break
                 fout.write(b)
                 done += len(b)
+                if progress:
+                    progress(done, total)
+    elif how == "zstandard":
+        import zstandard
+        dctx = zstandard.ZstdDecompressor()
+        done = 0
+        with open(src, "rb") as fin, open(tmp, "wb") as fout:
+            for chunk in dctx.read_to_iter(fin, read_size=8 << 20, write_size=8 << 20):
+                if cancelled and cancelled():
+                    raise InterruptedError("cancelled")
+                fout.write(chunk)
+                done += len(chunk)
                 if progress:
                     progress(done, total)
     else:
