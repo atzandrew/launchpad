@@ -65,7 +65,7 @@ DISTRO = _detect_distro() if SYSTEM == "Linux" else None
 LINKS = {
     "mtk_install": "https://github.com/bkerler/mtkclient/blob/main/README-INSTALL.md",
     "mtk_windows": "https://github.com/bkerler/mtkclient/blob/main/README-WINDOWS.md",
-    "mtk_windows_installer": "https://github.com/codefl0w/mtkclient-windows-installer",
+    "mtk_windows_installer": "https://github.com/codefl0w/mtkclient-windows-installer/releases/latest",
     "usbdk": "https://github.com/daynix/UsbDk/releases",
     "zstd": "https://github.com/facebook/zstd/releases",
     "cosmo_install": "https://github.com/atzandrew/cosmo-linux618/blob/main/docs/install.md",
@@ -274,9 +274,8 @@ def _mtk_help():
         items += [("text", "Follow the mtkclient install guide. It needs Homebrew's libusb."),
                   ("link", LINKS["mtk_install"], "mtkclient: macOS install guide")]
     else:
-        items += [("text", "Follow the mtkclient Windows guide, or use the community installer."),
-                  ("link", LINKS["mtk_windows"], "mtkclient: Windows install guide"),
-                  ("link", LINKS["mtk_windows_installer"], "mtkclient Windows installer (community)")]
+        items += [("text", "Download and run the mtkclient installer:"),
+                  ("link", LINKS["mtk_windows_installer"], "Download mtkclient installer")]
     items.append(("text", "Installed it as a git clone, or somewhere Launchpad does not look? "
                           "Use \"Locate mtk...\" and pick mtk or mtk.py."))
     return items
