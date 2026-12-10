@@ -683,7 +683,7 @@ class DevicePage(QWidget):
 
         row = QHBoxLayout()
         self.connect_btn = button("Prepare to connect", "primary", self.connect)
-        self.finish_btn = button("Disconnect and boot device", "danger", self.finish)
+        self.finish_btn = button("Disconnect", "danger", self.finish)
         self.forget_btn = button("Forget session", "ghost", self.forget)
         for b in (self.connect_btn, self.finish_btn):
             row.addWidget(b)
@@ -735,12 +735,10 @@ class DevicePage(QWidget):
                               on_finish=finished)
 
     def finish(self):
-        def after():
-            core.forget_session(self.app.paths)
-            self.app.session_lost()
-        self.win.runner.start("Finish", [MtkStep("Restarting the device", ["reset"], after=after)],
-                              on_finish=lambda ok, _m: ok and QMessageBox.information(
-                                  self, "Finished", "The Cosmo is restarting. You can unplug it now."))
+        core.forget_session(self.app.paths)
+        self.app.session_lost()
+        QMessageBox.information(self, "Done",
+                                "Unplug the USB cable, then hold the power key for about 20 seconds to boot.")
 
     def forget(self):
         core.forget_session(self.app.paths)
