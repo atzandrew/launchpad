@@ -18,7 +18,7 @@ import time
 import urllib.request
 
 APP_NAME = "Launchpad"
-VERSION = "0.7.0"
+VERSION = "0.8.0"
 
 RELEASE_REPO = "atzandrew/cosmo-linux618"
 COSMO_HWCODE = 0x788  # MT6771
