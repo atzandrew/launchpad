@@ -37,27 +37,34 @@ jobs:
           sudo apt-get install -y libegl1-mesa-dev
 
       - name: Install Python packages
-        run: pip install PySide6 pyinstaller zstandard
+        run: pip install PySide6 pyinstaller zstandard mtkclient
 
-      - name: Build
+      - name: Build Launchpad
         run: pyinstaller launchpad.spec
+
+      - name: Build mtk
+        run: pyinstaller mtk.spec
 
       - name: Package (Linux)
         if: runner.os == 'Linux'
         run: |
-          chmod +x dist/Launchpad
-          tar czf Launchpad-${{ matrix.name }}.tar.gz -C dist Launchpad
+          chmod +x dist/Launchpad dist/mtk
+          tar czf Launchpad-${{ matrix.name }}.tar.gz -C dist Launchpad mtk
 
       - name: Package (macOS)
         if: runner.os == 'macOS'
         run: |
+          chmod +x dist/mtk
+          cp dist/mtk dist/Launchpad.app/Contents/MacOS/mtk
           cd dist
           zip -ry ../Launchpad-${{ matrix.name }}.zip Launchpad.app
 
       - name: Package (Windows)
         if: runner.os == 'Windows'
         shell: bash
-        run: cp dist/Launchpad.exe Launchpad-${{ matrix.name }}.exe
+        run: |
+          cd dist
+          7z a ../Launchpad-${{ matrix.name }}.zip Launchpad.exe mtk.exe
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4

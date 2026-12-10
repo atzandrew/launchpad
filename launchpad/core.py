@@ -183,6 +183,12 @@ def find_mtk(config):
     candidates = []
     if saved:
         candidates.append(saved)
+    # Look next to the Launchpad executable (bundled mtk).
+    if FROZEN:
+        beside = os.path.join(os.path.dirname(sys.executable),
+                              "mtk.exe" if SYSTEM == "Windows" else "mtk")
+        if os.path.isfile(beside):
+            candidates.append(beside)
     found = shutil.which("mtk", path=_user_path())
     if found:
         candidates.append(found)
