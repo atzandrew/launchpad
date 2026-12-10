@@ -12,6 +12,9 @@ NAME = "mtk"
 
 a = Analysis(
     ["mtk_cli.py"],
+    hiddenimports=["Cryptodome", "Cryptodome.Cipher", "Cryptodome.Cipher.AES",
+                   "Cryptodome.Hash", "Cryptodome.Hash.SHA256", "Cryptodome.Util",
+                   "Cryptodome.Util.Padding"],
     noarchive=False,
 )
 pyz = PYZ(a.pure)

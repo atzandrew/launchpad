@@ -38,7 +38,7 @@ jobs:
 
       - name: Install Python packages
         run: |
-          pip install PySide6 pyinstaller zstandard pyusb pyserial pycryptodome colorama
+          pip install PySide6 pyinstaller zstandard pyusb pyserial pycryptodomex colorama
           pip install --no-deps git+https://github.com/bkerler/mtkclient.git
 
       - name: Build Launchpad
